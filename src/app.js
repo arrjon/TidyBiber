@@ -292,14 +292,16 @@ function lintAll(entries){
       const title=cleanField(x.fields.title);
       if(!first || !title) continue;
       const num=cleanField(x.fields.number);
-      const bucket=buckets.get(first.last)||[];
+      // Look under every ASCII folding of the surname: the same paper can be
+      // filed once as "Jørgensen" and once as "Jorgensen".
+      const bucket=[...new Set(first.lastKeys.flatMap(k=>buckets.get(k)||[]))];
       for(const prev of bucket){
         if(prev.num && num && prev.num!==num) continue;
         if(!authorFirstMatches(prev.first,first)) continue;
         if(titleSimilarity(prev.title,title).passes(DUP_TITLE_SIM)){ dupOf.set(x,prev.e); break; }
       }
-      bucket.push({e:x,first,title,num});
-      buckets.set(first.last,bucket);
+      const seen={e:x,first,title,num};
+      for(const k of first.lastKeys) buckets.set(k,(buckets.get(k)||[]).concat([seen]));
     }
     // Mirror each later→earlier link so the earlier entry is flagged too. Entry
     // order is preserved, so a partner list reads the way the file does.
@@ -507,6 +509,10 @@ function lintAll(entries){
   return entries;
 }
 const VERIFY_PROBLEM_RE=/mismatch|differs|fabrication|resolves to a different|Missing|Year:|author:|Author list|Journal\/venue:|abbreviated|Pages:|unreachable|timed out|Published version|Preprint|RETRACTED/i;
+/* The findings that say the entry cites the wrong work, rather than describing the
+   right one imprecisely: a retraction, a DOI that resolves to another paper, a title
+   the source barely recognises. Those are errors — a stale page range is a warning. */
+const VERIFY_ERROR_RE=/RETRACTED|resolves to a different paper|possible mismatch\/fabrication/i;
 const REPORT_CACHE_START="-----BEGIN TIDYBIBER VERIFICATION CACHE-----";
 const REPORT_CACHE_END="-----END TIDYBIBER VERIFICATION CACHE-----";
 function verificationIssue(e){
@@ -521,6 +527,10 @@ function verificationIssue(e){
   const hasProblem=v.notes&&v.notes.some(n=>VERIFY_PROBLEM_RE.test(n));
   const badUrl=v.urlStatus&&!v.urlStatus.ok;
   if(v.status==="found" && (hasProblem||badUrl)){
+    // "This is a different paper" outranks every field diff: report it first, and
+    // as an error — the citation is wrong, not merely out of date.
+    const fatal=v.notes&&v.notes.find(n=>VERIFY_ERROR_RE.test(n));
+    if(fatal) return {sev:"err",msg:`Verification: ${fatal}`};
     const note=(v.notes&&v.notes.find(n=>VERIFY_PROBLEM_RE.test(n))) ||
       (badUrl?`URL ${v.urlStatus.reason}`:"verification warning");
     return {sev:"warn",msg:`Verification: ${note}`};
@@ -564,8 +574,23 @@ function firstAuthorLast(authorStr){
   if(a.includes(",")) return keyNamePart(a.split(",")[0]);
   const parts=a.split(/\s+/); return parts[parts.length-1];
 }
-function keyNamePart(s){
-  return translitKey(s).trim().replace(/[^A-Za-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+function keyNamePart(s){ return slugName(translitKey(s)); }
+// Reduce an already-transliterated name to key-safe characters:
+// "Tejero-Cantero" survives, "O'Brien" becomes "O-Brien".
+function slugName(s){
+  return String(s||"").trim().replace(/[^A-Za-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+}
+/* Both ASCII foldings of a name, lowercased — two names belong to the same person
+   when either folding agrees, so a file spelling "Jorgensen" or "Joergensen" both
+   match Crossref's "Jørgensen". Feed this a raw (LaTeX or Unicode) name: once a
+   name is folded, what distinguished the two foldings is gone. Key arrays are
+   accepted as-is so a parsed author part can cache them. */
+function nameKeys(v){
+  if(Array.isArray(v)) return v;
+  const s=String(v||"");
+  if(!s.trim()) return [];
+  return [...new Set([slugName(translitKey(s)).toLowerCase(),
+                      slugName(translitPlain(s)).toLowerCase()])].filter(Boolean);
 }
 function firstMeaningfulWord(title){
   if(!title) return "";
@@ -582,30 +607,70 @@ function applyCase(s,mode){
   if(mode==="title")return s.charAt(0).toUpperCase()+s.slice(1).toLowerCase();
   return s;
 }
-/* Transliterate accented / LaTeX-escaped letters to plain ASCII for citation keys.
-   German convention: ü→ue, ö→oe, ä→ae, ß→ss; ø→oe, å→aa, æ→ae, œ→oe;
-   any other diacritic is stripped (é→e, ñ→n, ç→c). LaTeX macros (\"u, \o, \'e,
-   \c{c}, …) are resolved first. Used for key generation only. */
-function deLatex(s){
-  return s
-    .replace(/\\"\s*\{?([aouAOU])\}?/g,(m,c)=>({a:"ae",o:"oe",u:"ue",A:"Ae",O:"Oe",U:"Ue"}[c])) // umlaut macros
-    // control-word macros — also swallow the single space that terminates them in TeX
-    .replace(/\{?\\ss\}? ?/g,"ss")
-    .replace(/\\AE\b ?/g,"Ae").replace(/\\ae\b ?/g,"ae").replace(/\\OE\b ?/g,"Oe").replace(/\\oe\b ?/g,"oe")
-    .replace(/\\AA\b ?/g,"Aa").replace(/\\aa\b ?/g,"aa").replace(/\\O\b ?/g,"Oe").replace(/\\o\b ?/g,"oe")
-    .replace(/\\L\b ?/g,"L").replace(/\\l\b ?/g,"l").replace(/\\i\b ?/g,"i").replace(/\\j\b ?/g,"j")
-    // generic accent macros: keep the base letter, drop the accent
-    .replace(/\\[`'^~="vcuHrkbd.]\s*\{?([A-Za-z])\}?/g,"$1");
+/* ---------- LATEX ↔ UNICODE ---------------------------------
+   Bibliographic databases hand back real Unicode ("Åke Björck", "Žiga Avsec",
+   "Jørgensen") while a .bib file carries the same names as LaTeX escapes
+   ("Bj\"orck, \AAke", "Avsec, \v Ziga") — or as a bare ASCII spelling. Comparing
+   the two means resolving the LaTeX to Unicode first and only then folding to
+   ASCII. Folding happens two ways in the wild, so both are kept: "Jørgensen" is
+   filed as "Joergensen" by one author and as "Jorgensen" by the next. Citation
+   keys use the expanded folding; author matching accepts either (see nameKeys). */
+
+// Accent macros — \'e, \v{Z}, \"{o} … — as the combining mark each one adds.
+const TEX_ACCENTS={"`":"\u0300","'":"\u0301","^":"\u0302","~":"\u0303","=":"\u0304",
+  "u":"\u0306",".":"\u0307",'"':"\u0308","r":"\u030a","H":"\u030b","v":"\u030c",
+  "d":"\u0323","c":"\u0327","k":"\u0328","b":"\u0331"};
+// Control words standing for a letter of their own. \i / \j (dotless) resolve to
+// plain i / j — the missing dot is typography, not a different letter.
+const TEX_LETTERS={AA:"Å",aa:"å",AE:"Æ",ae:"æ",OE:"Œ",oe:"œ",ss:"ß",SS:"SS",
+  DJ:"Đ",dj:"đ",DH:"Ð",dh:"ð",TH:"Þ",th:"þ",NG:"Ŋ",ng:"ŋ",
+  O:"Ø",o:"ø",L:"Ł",l:"ł",i:"i",j:"j"};
+// Longest name first, so "\oe" is never read as "\o" + "e".
+const TEX_LETTER_NAMES=Object.keys(TEX_LETTERS).sort((a,b)=>b.length-a.length);
+// Ordinary commands that merely begin with one of those names must not be split
+// into letter + leftover. In practice only the "\o" family collides.
+const TEX_NOT_LETTERS=new Set(["over","overline","overbrace","overrightarrow","overleftarrow",
+  "omega","Omega","operatorname","oplus","ominus","otimes","odot","oint","oslash"]);
+function texLetter(word){
+  if(TEX_LETTERS[word]!==undefined) return TEX_LETTERS[word];
+  if(TEX_NOT_LETTERS.has(word)) return null;
+  // "\AAke", "\Lukasz": the space or {} that should terminate the macro was left
+  // out and the rest of the name runs straight on.
+  for(const name of TEX_LETTER_NAMES)
+    if(word.length>name.length && word.startsWith(name)) return TEX_LETTERS[name]+word.slice(name.length);
+  return null;
 }
-function translitKey(s){
+/* Resolve LaTeX escapes to the characters they stand for: \"o → ö, \AAke → Åke,
+   \v Ziga → Žiga, V\'\ictor → Víctor. Unknown macros are left untouched. */
+function latexToUnicode(s){
+  let out=String(s==null?"":s);
+  // Letter macros first, so an accent can still find its base letter in "\'\i".
+  // A macro's terminating space or {} is swallowed with it.
+  out=out.replace(/\\([A-Za-z]+)(\{\}|[ \t])?/g,(m,word)=>{
+    const rep=texLetter(word);
+    return rep===null?m:rep;      // not a letter macro: leave it for the caller to strip
+  });
+  out=out.replace(/\\([`'^~="urHvckdb.])\s*\{?\s*([A-Za-z])\s*\}?/g,(m,acc,base)=>base+TEX_ACCENTS[acc]);
+  return out.normalize("NFC");
+}
+const FOLD_EXPAND={"ä":"ae","ö":"oe","ü":"ue","Ä":"Ae","Ö":"Oe","Ü":"Ue","ß":"ss",
+  "ø":"oe","Ø":"Oe","å":"aa","Å":"Aa","æ":"ae","Æ":"Ae","œ":"oe","Œ":"Oe",
+  "ł":"l","Ł":"L","đ":"d","Đ":"D","ð":"d","Ð":"D","þ":"th","Þ":"Th","ŋ":"ng","Ŋ":"Ng"};
+const FOLD_PLAIN={...FOLD_EXPAND,"ä":"a","ö":"o","ü":"u","Ä":"A","Ö":"O","Ü":"U",
+  "ø":"o","Ø":"O","å":"a","Å":"A"};
+const FOLD_RE=/[äöüÄÖÜßøØåÅæÆœŒłŁđĐðÐþÞŋŊ]/g;
+function foldAscii(s,table){
   if(!s) return s;
-  s=deLatex(s);
-  s=s.replace(/[äöüÄÖÜßøØåÅæÆœŒłŁđĐðÐþÞ]/g,c=>({"ä":"ae","ö":"oe","ü":"ue","Ä":"Ae","Ö":"Oe","Ü":"Ue",
-    "ß":"ss","ø":"oe","Ø":"Oe","å":"aa","Å":"Aa","æ":"ae","Æ":"Ae","œ":"oe","Œ":"Oe",
-    "ł":"l","Ł":"L","đ":"d","Đ":"D","ð":"d","Ð":"D","þ":"th","Þ":"Th"}[c]));
-  s=s.normalize("NFD").replace(/[̀-ͯ]/g,"");      // strip remaining diacritics
-  return s.replace(/[{}\\]/g,"");                            // drop any leftover TeX braces/slashes
+  return latexToUnicode(s).replace(FOLD_RE,c=>table[c])
+    .normalize("NFD").replace(/[̀-ͯ]/g,"")  // strip remaining diacritics
+    .replace(/[{}\\]/g,"");                         // drop any leftover TeX braces/slashes
 }
+/* German/Nordic convention: ü→ue, ö→oe, ä→ae, ß→ss; ø→oe, å→aa, æ→ae, œ→oe;
+   any other diacritic is stripped (é→e, ñ→n, ç→c). Used for citation keys. */
+function translitKey(s){ return foldAscii(s,FOLD_EXPAND); }
+/* The other convention in the wild: the diacritic is simply dropped (ö→o, ø→o,
+   å→a), which is how a name reaches a .bib file that was typed on an ASCII keyboard. */
+function translitPlain(s){ return foldAscii(s,FOLD_PLAIN); }
 function makeKey(e){
   const ks=CONFIG.keyStyle;
   // transliterate the source fields FIRST, so accented first letters survive word extraction
@@ -1043,7 +1108,7 @@ function importedVerifyNoteResolved(e,v,note){
     return !sameDoi || titleNowMatches;
   }
   m=n.match(/^First author: file=.* vs .*=([^\s]+)$/);
-  if(m) return authorLastMatches(normAuthorLast(entryFirstAuthorLast(e)),normAuthorLast(m[1]));
+  if(m) return authorLastMatches(entryFirstAuthorLast(e),m[1]);
   m=n.match(/^Missing author; found (.+)$/);
   if(m) return !!cleanField(e.fields.author) && !bibAuthorsDiffer(e.fields.author,m[1]);
   if(/^Author names abbreviated; .* has fuller names:/.test(n) && v.matchedAuthors!=null)
@@ -1222,9 +1287,9 @@ function publishedAuthorMatch(e,c){
   const fileAuthors=authorPartsFromBib(e.fields.author||e.fields.editor||"");
   if(!fileAuthors.length) return true;
 
-  const entryFirst=normAuthorLast(entryFirstAuthorLast(e));
-  const candidateFirst=normAuthorLast(c.firstAuthor);
-  if(entryFirst && candidateFirst && !authorLastMatches(entryFirst,candidateFirst)){
+  const entryFirst=nameKeys(entryFirstAuthorLast(e));
+  const candidateFirst=nameKeys(c.firstAuthor);
+  if(entryFirst.length && candidateFirst.length && !authorLastMatches(entryFirst,candidateFirst)){
     return false;
   }
 
@@ -1233,7 +1298,7 @@ function publishedAuthorMatch(e,c){
 
   // If the source only gives a first author, accept that as the minimum
   // identity evidence; otherwise title-only preprint upgrades are too risky.
-  return !!(entryFirst && candidateFirst);
+  return !!(entryFirst.length && candidateFirst.length);
 }
 function publishedTitleMatch(original,candidate){
   const sim=titleSimilarity(original,candidate||"");
@@ -1301,10 +1366,15 @@ function lowTitleSimilarity(r,title){
   if(!title || !r.title) return false;
   return !titleSimilarity(title,r.title).passes(CONFIG.verification.titleSimThreshold);
 }
-function normAuthorLast(s){ return keyNamePart(translitKey(String(s||""))).toLowerCase(); }
-function normAuthorFirst(s){ return keyNamePart(translitKey(String(s||""))).toLowerCase(); }
+function normAuthorLast(s){ return keyNamePart(String(s||"")).toLowerCase(); }
+function normAuthorFirst(s){ return keyNamePart(String(s||"")).toLowerCase(); }
+/* Takes raw names — or the key arrays a parsed author part already carries. Both
+   ASCII foldings are tried, so "Jørgensen" matches a file that wrote either
+   "Joergensen" or "Jorgensen"; pass an already-folded name and only that one
+   spelling can match. */
 function authorLastMatches(a,b){
-  return !!(a && b && (a===b || a.endsWith("-"+b) || b.endsWith("-"+a)));
+  const A=nameKeys(a), B=nameKeys(b);
+  return A.some(x=>B.some(y=>x===y || x.endsWith("-"+y) || y.endsWith("-"+x)));
 }
 function authorFirstMatches(a,b){
   if(!a.first || !b.first) return true;
@@ -1315,18 +1385,21 @@ function authorFirstMatches(a,b){
     const initialsOk=short.length===1 ? short[0]===long[0] : long.startsWith(short);
     if(!initialsOk) return false;
   }
-  if(a.first===b.first) return true;
+  const A=a.firstKeys, B=b.firstKeys;
+  if(A.some(x=>B.includes(x))) return true;
   // Both names spelled out: same person only when one is a prefix of the other
   // (Jon/Jonathan). First-letter matching is far too lax here — "Jonathan" vs
   // "James" must count as a conflict.
   if(!a.firstInitial && !b.firstInitial)
-    return a.first.startsWith(b.first) || b.first.startsWith(a.first);
+    return A.some(x=>B.some(y=>x.startsWith(y) || y.startsWith(x)));
   return true; // initials agree and at least one side is written as initials
 }
 // Whitespace/period/hyphen-separated name tokens, stripped to letters:
 // "J. D." → ["J","D"], "Jon D" → ["Jon","D"], "Jean-Paul" → ["Jean","Paul"].
+// Accents are folded away first, or "Žiga" would tokenize as "iga" and hand back
+// the wrong initial.
 function firstNameTokens(raw){
-  return String(raw||"").replace(/[{}]/g," ")
+  return translitPlain(String(raw||""))
     .split(/[\s.\-]+/)
     .map(t=>t.replace(/[^A-Za-z]/g,""))
     .filter(Boolean);
@@ -1350,7 +1423,11 @@ function isInitialsOnly(raw){
   return tokens.every(t=>t.length===1);
 }
 function authorPartsFromName(raw){
-  const s=String(raw||"").trim().replace(/[{}]/g,"");
+  const display=String(raw||"").trim().replace(/[{}]/g,"");
+  // Resolve the LaTeX before splitting: "\v Ziga" is one name, not a macro and a
+  // name, and "Bj\"orck, \AAke" only reads as "Björck, Åke" once the escapes are
+  // gone. The Unicode is kept (not folded) so both foldings stay available.
+  const s=latexToUnicode(raw).replace(/[{}\\]/g,"").replace(/\s+/g," ").trim();
   if(!s) return null;
   let last="", first="", firstRaw="";
   if(s.includes(",")){
@@ -1359,7 +1436,10 @@ function authorPartsFromName(raw){
   }else{
     const parts=s.split(/\s+/).filter(Boolean);
     const tail=parts[parts.length-1]||"";
-    if(parts.length>=2 && /^[A-Z](?:\.?[A-Z]){0,3}\.?$/i.test(tail) && (/[.]/.test(tail) || /^[A-Z]{1,4}$/.test(tail))){
+    // Judge the trailing initials on the folded form: PubMed files "Björck Å",
+    // where the initial is no more ASCII than the surname.
+    const tailAscii=translitPlain(tail);
+    if(parts.length>=2 && /^[A-Z](?:\.?[A-Z]){0,3}\.?$/i.test(tailAscii) && (/[.]/.test(tailAscii) || /^[A-Z]{1,4}$/.test(tailAscii))){
       last=parts[0]; firstRaw=tail; first=tail;
     }else{
       last=tail; firstRaw=parts.slice(0,-1).join(" "); first=parts[0]||"";
@@ -1367,8 +1447,9 @@ function authorPartsFromName(raw){
   }
   const initials=authorInitials(firstRaw);
   const firstInitial=isInitialsOnly(firstRaw);
-  last=normAuthorLast(last); first=normAuthorFirst(first);
-  return last?{last,first,firstInitial,initials,display:s}:null;
+  const lastKeys=nameKeys(last), firstKeys=nameKeys(first);
+  return lastKeys.length?{last:normAuthorLast(last), lastText:last, lastKeys,
+    first:normAuthorFirst(first), firstKeys, firstInitial, initials, display}:null;
 }
 function authorPartsFromBib(raw){
   return String(raw||"").split(/\s+and\s+/i).map(authorPartsFromName).filter(Boolean);
@@ -1380,15 +1461,15 @@ function authorListCompare(e,r){
   const file=authorPartsFromBib(e.fields.author||e.fields.editor||"");
   const db=authorPartsFromList(r.authors||"");
   if(!file.length || !db.length) return null;
-  const matched=file.filter(a=>db.some(b=>authorLastMatches(a.last,b.last) && authorFirstMatches(a,b))).length;
+  const matched=file.filter(a=>db.some(b=>authorLastMatches(a.lastKeys,b.lastKeys) && authorFirstMatches(a,b))).length;
   const conflicts=file.map(a=>{
-    const sameLast=db.filter(b=>authorLastMatches(a.last,b.last));
+    const sameLast=db.filter(b=>authorLastMatches(a.lastKeys,b.lastKeys));
     if(!sameLast.length || sameLast.some(b=>authorFirstMatches(a,b))) return null;
     return {file:a.display, db:sameLast.map(b=>b.display).join(" / ")};
   }).filter(Boolean);
   const firstNameConflicts=conflicts.length;
-  const unmatchedFile=file.filter(a=>!db.some(b=>authorLastMatches(a.last,b.last) && authorFirstMatches(a,b))).map(a=>a.display);
-  const unmatchedDb=db.filter(b=>!file.some(a=>authorLastMatches(a.last,b.last) && authorFirstMatches(a,b))).map(b=>b.display);
+  const unmatchedFile=file.filter(a=>!db.some(b=>authorLastMatches(a.lastKeys,b.lastKeys) && authorFirstMatches(a,b))).map(a=>a.display);
+  const unmatchedDb=db.filter(b=>!file.some(a=>authorLastMatches(a.lastKeys,b.lastKeys) && authorFirstMatches(a,b))).map(b=>b.display);
   const denom=Math.min(file.length,db.length);
   const ratio=denom?matched/denom:0;
   return {
@@ -1402,10 +1483,10 @@ function authorExpansionCandidates(e,r){
   const db=authorPartsFromList(r.authors||"");
   if(!file.length || !db.length) return [];
   return file.map(a=>{
-    const b=db.find(x=>authorLastMatches(a.last,x.last) && authorFirstMatches(a,x));
+    const b=db.find(x=>authorLastMatches(a.lastKeys,x.lastKeys) && authorFirstMatches(a,x));
     if(!b) return null;
     const dbLooksFull=!b.firstInitial && b.first && b.first.length>1;
-    if(!dbLooksFull || a.first===b.first) return null;
+    if(!dbLooksFull || a.firstKeys.some(x=>b.firstKeys.includes(x))) return null;
     // The file abbreviates the name if it's written as initials ("J.", "J-P")
     // or as a proper prefix of the database's fuller form (Jon → Jonathan).
     // A short-but-different real name (Mary vs Maria) is NOT an abbreviation.
@@ -1435,15 +1516,18 @@ function authorListIssueNote(authorList,source){
   ].filter(Boolean).join("; ");
   return `Author list overlap low vs ${source}: matched ${authorList.matched}/${denom} authors${detail?`; ${detail}`:""}`;
 }
+/* The first author's last name with its LaTeX resolved but its accents intact —
+   comparisons need the unfolded name, and normAuthorLast() puts it in reading
+   shape for a note. */
 function entryFirstAuthorLast(e){
-  const raw=e.fields.author||e.fields.editor||"";
-  return raw ? firstAuthorLast(raw) : "";
+  const first=authorPartsFromBib(e.fields.author||e.fields.editor||"")[0];
+  return first?first.lastText:"";
 }
 function titleAuthorMismatch(e,r){
   if(r._lookup!=="title") return false;
-  const efAuthor=normAuthorLast(entryFirstAuthorLast(e));
-  const dbAuthor=normAuthorLast(r.firstAuthor);
-  return !!(efAuthor && dbAuthor && !authorLastMatches(efAuthor,dbAuthor));
+  const efAuthor=nameKeys(entryFirstAuthorLast(e));
+  const dbAuthor=nameKeys(r.firstAuthor);
+  return !!(efAuthor.length && dbAuthor.length && !authorLastMatches(efAuthor,dbAuthor));
 }
 function doiSuggestionConfidence(e,r,title){
   if(!r || !r.doi) return {ok:false, reason:""};
@@ -1532,8 +1616,8 @@ function addVerifyFix(out,field,value,label,auto){
 function safeRecordForFixes(e,r,title){
   if(!r) return false;
   if(title && r.title && !titleSimilarity(title,r.title).passes(Math.max(0.75,CONFIG.verification.titleSimThreshold))) return false;
-  const efAuthor=normAuthorLast(entryFirstAuthorLast(e));
-  if(r.firstAuthor && efAuthor && !authorLastMatches(efAuthor,normAuthorLast(r.firstAuthor))) return false;
+  const efAuthor=entryFirstAuthorLast(e);
+  if(r.firstAuthor && efAuthor && !authorLastMatches(efAuthor,r.firstAuthor)) return false;
   const authorList=authorListCompare(e,r);
   if(authorList && !authorList.ok) return false;
   return true;
@@ -1663,7 +1747,8 @@ async function verifyEntry(e){
   const primarySafeFixes=safeRecordForFixes({fields:{...e.fields, title}},primary,title);
 
   const efYear=(e.fields.year||"").replace(/\D/g,"");
-  const efAuthor=normAuthorLast(entryFirstAuthorLast(e));
+  const efAuthorName=entryFirstAuthorLast(e);
+  const efAuthor=normAuthorLast(efAuthorName);
   const efTitle=cleanField(e.fields.title);
   const jfield=venueFieldFor(e);
   const efJournal=(e.fields.journal||e.fields.journaltitle||e.fields.booktitle||"").replace(/[{}]/g,"").trim();
@@ -1694,7 +1779,7 @@ async function verifyEntry(e){
       out.notes.push(`Missing year; found ${r.source}=${r.year}`);
       if(safeFixes) addFix("year",r.year,`Add year ${r.year}`);
     }
-    if(r.firstAuthor && efAuthor && !authorLastMatches(efAuthor,normAuthorLast(r.firstAuthor)))
+    if(r.firstAuthor && efAuthorName && !authorLastMatches(efAuthorName,r.firstAuthor))
       out.notes.push(`First author: file=${efAuthor} vs ${r.source}=${normAuthorLast(r.firstAuthor)}`);
     const authorList=authorListCompare(e,r);
     if(authorList && !authorList.ok){
@@ -1771,7 +1856,7 @@ async function verifyEntry(e){
         if(primarySafeFixes) addFix("author",dbAuthors,authorFixLabel("Add authors",dbAuthors));
       }else{
         const authorList=authorListCompare(e,primary);
-        const firstMismatch=primary.firstAuthor && efAuthor && !authorLastMatches(efAuthor,normAuthorLast(primary.firstAuthor));
+        const firstMismatch=primary.firstAuthor && efAuthorName && !authorLastMatches(efAuthorName,primary.firstAuthor);
         const listMismatch=!!(authorList && !authorList.ok);
         const expansions=authorList && authorList.ok ? authorExpansionCandidates(e,primary) : [];
         if(primarySafeFixes && (firstMismatch||listMismatch) && bibAuthorsDiffer(fileAuthors,dbAuthors))
@@ -2090,14 +2175,15 @@ function entryIssueCategories(e){
   }
   const v=e._verify;
   if(v && v.status==="found"){
-    // Extra notes inherit the severity of the entry's verification issue; they get
-    // no "other" fallback, since the first note already reaches it as a lint issue.
-    const sev=(verificationIssue(e)||{}).sev==="err" ? "err" : "warn";
+    // Each note carries its own weight — a wrong-paper or retraction note colours
+    // its chip red, a field diff sitting next to it stays amber. No "other"
+    // fallback here, since the headline note already reaches it as a lint issue.
     for(const note of v.notes||[]){
       if(!VERIFY_PROBLEM_RE.test(note)) continue;
+      const sev=VERIFY_ERROR_RE.test(note) ? "err" : "warn";
       for(const k of messageCategoryKeys(note)) add(k,sev);
     }
-    if(v.urlStatus && !v.urlStatus.ok) add("vurl",sev);
+    if(v.urlStatus && !v.urlStatus.ok) add("vurl","warn");
   }
   return out;
 }
@@ -2677,7 +2763,10 @@ function paintVerify(e){
   if(!slot||!e._verify)return;
   if(e._resolved){ slot.innerHTML=""; return; }
   const v=e._verify;
-  const cls=v.status==="found"?(v.notes.some(n=>VERIFY_PROBLEM_RE.test(n))?"w":"ok"):v.status==="notfound"?"nf":"e";
+  const cls=v.status==="found"
+    ? (v.notes.some(n=>VERIFY_ERROR_RE.test(n)) ? "e"
+      : v.notes.some(n=>VERIFY_PROBLEM_RE.test(n)) ? "w" : "ok")
+    : v.status==="notfound" ? "nf" : "e";
   const preview=v.doiPreview;
   const link=preview?` ${doiAnchor(preview.url,preview.doi)}`:
     (v.matchedUrl&&v.matchedDoi)?` ${doiAnchor(v.matchedUrl,v.matchedDoi)}`:
