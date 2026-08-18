@@ -19,7 +19,7 @@ Runs entirely in your browser.
 ## What it does
 
 - 🔍 **Lints** every entry — missing/unexpected fields, bad years, page ranges, non-bare DOIs, duplicate keys & DOIs, and more.
-- ⚡ **Autocorrects** the easy stuff with one click (`dio`→`doi`, `1-9`→`1--9`, bare DOIs, brace-protected terms…).
+- ⚡ **Autocorrects** the easy stuff with one click (`dio`→`doi`, `1-9`→`1--9`, bare DOIs, `&`→`\&`, brace-protected terms…).
 - 🎨 **Formats on load** — entries sorted, fields ordered and aligned.
 - 🔑 **Citation-key styles** — automatically generate keys from author, year, title.
 - 🌐 **Verifies online** against Crossref, OpenAlex, Semantic Scholar, DataCite, DBLP & PMLR — each entry is checked against the first source (in your configured order) that returns a confident match on title, year, author, venue, pages and DOI, with fixes that apply the looked-up value.

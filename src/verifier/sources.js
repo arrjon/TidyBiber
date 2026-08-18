@@ -5,6 +5,7 @@ import { createOpenAlexSource } from "./openalex.js";
 import { createPmlrSource } from "./pmlr.js";
 import { createPubMedSource } from "./pubmed.js";
 import { createSemanticScholarSource } from "./semantic-scholar.js";
+import { decodeRecord } from "./shared.js";
 
 export const SOURCE_DESCRIPTIONS = {
   crossref: "journals, books, conferences — the broadest source",
@@ -16,8 +17,21 @@ export const SOURCE_DESCRIPTIONS = {
   pmlr: "Proceedings of Machine Learning Research (title only)"
 };
 
+/* Wrap a source so every record it returns is HTML-decoded — one place for it,
+   instead of each source's normalizer having to remember. */
+function decodingSource(src){
+  const out={};
+  for(const k in src){
+    const v=src[k];
+    out[k]= typeof v==="function"
+      ? (...args)=>Promise.resolve(v(...args)).then(decodeRecord)
+      : v;
+  }
+  return out;
+}
+
 export function createSources(deps){
-  return {
+  const sources={
     crossref: createCrossrefSource(deps),
     pubmed: createPubMedSource(deps),
     openalex: createOpenAlexSource(deps),
@@ -26,4 +40,6 @@ export function createSources(deps){
     dblp: createDblpSource(deps),
     pmlr: createPmlrSource(deps)
   };
+  for(const k in sources) sources[k]=decodingSource(sources[k]);
+  return sources;
 }

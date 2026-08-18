@@ -75,11 +75,13 @@ const DEFAULT_CONFIG = {
     detectDuplicateEntries: true, // same first author + similar title under two keys
     warnUnknownFields: true,
     monthAbbrev: true,            // month should be an integer 1..12
-    dateToYear: true              // biblatex date should be reduced to a plain year
+    dateToYear: true,             // biblatex date should be reduced to a plain year
+    escapeAmpersand: true         // & must be written \& (and never as "&amp;")
   },
   autofix: {
     renameKeys: false,             // allow Auto-fix to rename citation keys
-    fixDoi: false                  // allow Auto-fix to apply DOI values found by online verification
+    fixDoi: false,                 // allow Auto-fix to apply DOI values found by online verification
+    expandNames: true              // allow Auto-fix to expand abbreviated author/journal names
   },
   verification: {
     // Sources are tried in this order. Disable or reorder them in Config.
@@ -432,6 +434,17 @@ function lintAll(entries){
             [{label:"Brace it",kind:"setField",field:pf,value:protectWordsInValue(pv),auto:true}]);
       }
     }
+    // ampersands — matching what the serializer writes on export, so a bare "&"
+    // (a LaTeX error) or an "&amp;" left over from an HTML source is visible here
+    if(ch.escapeAmpersand){
+      for(const f of Object.keys(e.fields)){
+        if(!ampEscapable(f) || (e.bare&&e.bare[f])) continue;
+        const fixed=escapeAmpersands(e.fields[f]);
+        if(fixed!==e.fields[f])
+          add("warn",`Ampersand in ${f} must be escaped as \\& for LaTeX`,fixed,
+            [{label:"Escape → \\&",kind:"setField",field:f,value:fixed,auto:true}]);
+      }
+    }
     // citation key style — the suggested key is pre-disambiguated, so renaming
     // (manually or via Auto-fix) can never collide with another entry's key
     if(CONFIG.keyStyle.mode!=="off"){
@@ -598,6 +611,35 @@ function firstAuthorLastFromName(a){
    names, where a style's casing rules would otherwise mangle "PLoS ONE" or
    "IEEE Transactions on Signal Processing". */
 const PROTECTED_FIELDS=["title","journal","journaltitle","booktitle"];
+/* An ampersand is a LaTeX command character, so a bib value must carry it as
+   "\&" — a bare "&" breaks the build and "&amp;" (what Crossref & co. return, or
+   what a copy-paste out of a browser leaves behind) prints literally. url/doi/file
+   are exempt: their ampersands sit inside \url{…}, where the escape would corrupt
+   the link. */
+const AMP_RAW_FIELDS=["url","doi","file","eprint","urldate"];
+function ampEscapable(field){ return !AMP_RAW_FIELDS.includes(String(field||"").toLowerCase()); }
+function escapeAmpersands(value){
+  let v=String(value==null?"":value);
+  // decode to a stable string first: a double-escaped "&amp;amp;" (Crossref does
+  // emit those) needs two passes, so one fix converges instead of two
+  for(let i=0;i<3;i++){
+    const dec=v.replace(/&amp;/gi,"&");
+    if(dec===v) break;
+    v=dec;
+  }
+  return v.replace(/\\?&/g,m=>m==="\\&"?m:"\\&");   // bare & → \& ; an existing \& is kept
+}
+/* "John Wiley \& Sons" (what the file holds) and "John Wiley & Sons" (what a
+   lookup returns) are the same value: compare with the escape normalized away, so
+   an applied fix still counts as resolved. */
+function unescapeAmpersands(s){ return String(s==null?"":s).replace(/&amp;/gi,"&").replace(/\\&/g,"&"); }
+function sameFieldText(a,b){ return unescapeAmpersands(a)===unescapeAmpersands(b); }
+// A value written into a field by a fix or a lookup, made BibTeX-ready so the
+// entry does not immediately re-lint as unescaped.
+function fieldValueForWrite(field,value){
+  const v=String(value==null?"":value);
+  return CONFIG.checks.escapeAmpersand && ampEscapable(field) ? escapeAmpersands(v) : v;
+}
 function protectWordsInValue(value){
   let t=value;
   for(const w of CONFIG.protectedWords){
@@ -691,6 +733,7 @@ function serializeEntry(e,useFixedKey,overrideKey){
     if(!bare){
       if(fn==="title" && F.titlecaseTitles) v=titleCase(v);
       if(PROTECTED_FIELDS.includes(fn)) v=protectWordsInValue(v);
+      if(CONFIG.checks.escapeAmpersand && ampEscapable(fn)) v=escapeAmpersands(v);
       if(fn==="doi" && CONFIG.checks.doiFormat) v=normDoi(v);
       if(fn==="pages" && CONFIG.checks.requirePageRangeDash)
         v=canonicalPages(v);
@@ -979,7 +1022,7 @@ function importedFixResolved(e,f){
     // target — otherwise an unapplied "Expand" fix would look already-satisfied.
     return cur && journalMatch(cur,val) && !(journalLooksAbbreviated(cur) && !journalLooksAbbreviated(val));
   if(f.field==="author") return cur && !bibAuthorsDiffer(cur,val);
-  return cur && cur===val;
+  return cur && sameFieldText(cur,val);
 }
 /* Compare two BibTeX author strings ignoring case, braces, punctuation and
    "First Last" vs "Last, First" ordering differences that don't change who's listed. */
@@ -1405,21 +1448,38 @@ function authorFixLabel(verb,authors){
   const preview=list.length>2?`${list[0]} et al. (${list.length} authors)`:authors;
   return `${verb} → ${preview}`;
 }
+/* Two fields can carry the same identifier: a journal that numbers articles instead
+   of paginating them is usually filed with that number in `number`, and sources report
+   it as both `issue` and `article-number`. So a suggestion is dropped when a sibling
+   field already holds that exact value — otherwise the entry ends up carrying it
+   twice under two names. A genuinely different value still gets suggested. */
+const NUMBER_SIBLINGS=["number","issue","articleno"];
+function sameNumberValue(a,b){
+  const n=s=>{ const t=String(s||"").trim().toLowerCase(); return /^0\d+$/.test(t)?t.replace(/^0+/,""):t; };
+  return !!n(a) && n(a)===n(b);
+}
 function optionalLookupFields(e,r){
   const specs=[
     {field:"volume", value:r.volume},
-    {field:(e.fields.issue!=null && e.fields.number==null)?"issue":"number", value:r.number||r.issue, present:["number","issue"]},
+    {field:(e.fields.issue!=null && e.fields.number==null)?"issue":"number", value:r.number||r.issue,
+      present:["number","issue"], siblings:NUMBER_SIBLINGS},
     {field:"month", value:r.month},
-    {field:"articleno", value:r.articleno}
+    {field:"articleno", value:r.articleno, siblings:NUMBER_SIBLINGS}
   ];
   return specs.map(spec=>({
     field:spec.field,
     value:cleanField(spec.value),
-    present:spec.present||[spec.field]
-  })).filter(spec=>spec.value && !spec.present.some(f=>cleanField(e.fields[f])));
+    present:spec.present||[spec.field],
+    siblings:spec.siblings||[]
+  })).filter(spec=>spec.value
+    && !spec.present.some(f=>cleanField(e.fields[f]))
+    && !spec.siblings.some(f=>sameNumberValue(e.fields[f]&&cleanField(e.fields[f]),spec.value)));
 }
-function addVerifyFix(out,field,value,label){
-  if(value && !out.fixes.some(f=>f.field===field)) out.fixes.push({field,value:String(value),label});
+/* `auto` marks a fix Auto-fix may apply unattended: only the expansions, where the
+   lookup confirmed the same authors/venue and merely spells them out in full. */
+function addVerifyFix(out,field,value,label,auto){
+  if(value && !out.fixes.some(f=>f.field===field))
+    out.fixes.push({field,value:String(value),label,auto:!!auto});
 }
 function safeRecordForFixes(e,r,title){
   if(!r) return false;
@@ -1461,7 +1521,7 @@ function addPublishedRecordFixes(e,out,r){
     }else if(journalLooksAbbreviated(efJournal) && !journalLooksAbbreviated(dbJournal)
              && dbJournal.length>efJournal.length && dbJournal.toLowerCase()!==efJournal.toLowerCase()){
       out.notes.push(`Journal abbreviated: file="${efJournal}" vs full name "${dbJournal}"`);
-      addVerifyFix(out,jfield,dbJournal,`Expand ${jfield} → ${dbJournal}`);
+      addVerifyFix(out,jfield,dbJournal,`Expand ${jfield} → ${dbJournal}`,true);
     }
   }
   if(r.pages && pagesExpected){
@@ -1569,7 +1629,7 @@ async function verifyEntry(e){
   // Publisher is only required for these types; don't push it onto articles.
   const publisherExpected=e.fields.publisher!=null||["book","incollection","inbook"].includes(e.type);
   // record a one-click fix (first source to suggest a given field wins)
-  const addFix=(field,value,label)=>addVerifyFix(out,field,value,label);
+  const addFix=(field,value,label,auto)=>addVerifyFix(out,field,value,label,auto);
   // The entry already cites a real (non-preprint) venue — i.e. the paper is published.
   const entryHasPublishedVenue=!!(efJournal && !isPreprintVenue(efJournal));
 
@@ -1618,7 +1678,7 @@ async function verifyEntry(e){
                && dbJournal.length>efJournal.length && dbJournal.toLowerCase()!==efJournal.toLowerCase()){
         // Same journal, but the file uses an abbreviation and the lookup spells it out.
         out.notes.push(`Journal abbreviated: file="${efJournal}" vs full name "${dbJournal}"`);
-        if(safeFixes) addFix(jfield,dbJournal,`Expand ${jfield} → ${dbJournal}`);
+        if(safeFixes) addFix(jfield,dbJournal,`Expand ${jfield} → ${dbJournal}`,true);
       }
     }
     if(r.pages){
@@ -1671,7 +1731,7 @@ async function verifyEntry(e){
           addFix("author",dbAuthors,authorFixLabel("Set authors",dbAuthors));
         else if(primarySafeFixes && expansions.length && bibAuthorsDiffer(fileAuthors,dbAuthors)){
           out.notes.push(authorExpansionNote(expansions,primary.source));
-          addFix("author",dbAuthors,authorFixLabel("Expand authors",dbAuthors));
+          addFix("author",dbAuthors,authorFixLabel("Expand authors",dbAuthors),true);
         }
       }
     }
@@ -1910,6 +1970,7 @@ const ISSUE_CATEGORIES=[
   {key:"month",      label:"Month format",           re:/^Month must be an integer/i},
   {key:"protected",  label:"Protected words",        re:/not brace-protected/i},
   {key:"allcaps",    label:"ALL-CAPS title",         re:/^Title is ALL-CAPS/i},
+  {key:"amp",        label:"Ampersand",              re:/^Ampersand in/i},
   {key:"type",       label:"Unknown type",           re:/^Unknown entry type/i},
   {key:"eventtitle", label:"eventtitle → booktitle", re:/eventtitle/i},
   {key:"retracted",  label:"Retracted",              re:/RETRACTED/},
@@ -1972,9 +2033,12 @@ function autoFixTooltip(entries){
       else if(/DOI should be bare/i.test(msg)) addType("DOI URL/prefix cleanup");
       else if(/Month must be an integer/i.test(msg)) addType("month names/abbreviations");
       else if(/is not brace-protected/i.test(msg)) addType("protected words in titles/venues");
+      else if(/^Ampersand in/i.test(msg)) addType("ampersand escapes (\\&)");
       else addType(msg.replace(/\s+/g," ").trim());
     }
-    if(autoVerifyFixes(e).length) addType("verified DOI additions/updates");
+    const vActs=autoVerifyFixes(e);
+    if(vActs.some(a=>a.field==="doi")) addType("verified DOI additions/updates");
+    if(vActs.some(a=>a.field!=="doi")) addType("expanded author & journal names");
   }
   return types.length
     ? `Auto-fix will fix: ${types.join(", ")}.`
@@ -2159,7 +2223,7 @@ function entryEl(e){
 function mutateEntry(e,act){
   const unbare=f=>{ if(e.bare) delete e.bare[f]; };
   switch(act.kind){
-    case "setField": e.fields[act.field]=act.value; unbare(act.field); return true;
+    case "setField": e.fields[act.field]=fieldValueForWrite(act.field,act.value); unbare(act.field); return true;
     case "removeField": delete e.fields[act.field]; unbare(act.field); return true;
     case "renameField":{
       const v=e.fields[act.field];
@@ -2215,11 +2279,16 @@ function applyFix(e,act){
     act.kind==="renameField" ? `Kept "${act.field}" — "${act.to}" already has a different value` :
     "Nothing to fix");
 }
+/* Verification fixes Auto-fix may apply by itself: DOI values (opt-in, since they
+   change what the entry points at) and the expansions — an abbreviated author list
+   or journal name replaced by the full one the lookup confirmed. */
 function autoVerifyFixes(e){
-  if(!CONFIG.autofix.fixDoi || e._resolved || !e._verify) return [];
+  if(e._resolved || !e._verify) return [];
   return (e._verify.fixes||[])
-    .filter(f=>f.field==="doi" && f.value)
-    .map(f=>({kind:"setField",field:"doi",value:f.value}));
+    .filter(f=>f.value && (f.field==="doi"
+      ? CONFIG.autofix.fixDoi
+      : (f.auto && CONFIG.autofix.expandNames)))
+    .map(f=>({kind:"setField",field:f.field,value:f.value}));
 }
 function autoFixEntry(e){
   let n=0;
@@ -2630,6 +2699,7 @@ function buildConfigUI(){
     ${chk("doiFormat","DOI must be bare (not a URL)")}
     ${chk("monthAbbrev","Month must be an integer from 1 to 12")}
     ${chk("dateToYear","Reduce biblatex date to a plain year")}
+    ${chk("escapeAmpersand","Escape ampersands as <code class=\"k\">\\&amp;</code> (never <code class=\"k\">&amp;amp;</code> or a bare <code class=\"k\">&amp;</code>)")}
     ${chk("detectDuplicateKeys","Detect duplicate keys")}
     ${chk("detectDuplicateDOIs","Detect duplicate DOIs")}
     ${chk("detectDuplicateEntries","Detect duplicate entries (same first author, similar title)")}
@@ -2639,6 +2709,7 @@ function buildConfigUI(){
   <details class="cfg"><summary>Auto-fix</summary><div class="inner">
     <div class="row"><input type="checkbox" id="af_keys" ${C.autofix.renameKeys?"checked":""}><label>Auto-fix may rename citation keys</label></div>
     <div class="row"><input type="checkbox" id="af_doi" ${C.autofix.fixDoi?"checked":""}><label>Auto-fix may add or update DOI fields from verification</label></div>
+    <div class="row"><input type="checkbox" id="af_expand" ${C.autofix.expandNames?"checked":""}><label>Auto-fix may expand abbreviated author and journal names from verification <span class="muted">— only where the lookup confirmed the same authors/venue</span></label></div>
   </div></details>
 
   <details class="cfg"><summary>Online verification</summary><div class="inner">
@@ -2711,6 +2782,7 @@ function readConfigUI(silent){
   document.querySelectorAll("[data-ck]").forEach(cb=>C.checks[cb.dataset.ck]=cb.checked);
   C.autofix.renameKeys=g("af_keys").checked;
   C.autofix.fixDoi=g("af_doi").checked;
+  C.autofix.expandNames=g("af_expand").checked;
   // verification
   C.verification.sourceOrder=[...document.querySelectorAll("[data-src-row]")].map(row=>row.dataset.srcRow).filter(s=>SOURCES[s]);
   C.verification.sources=[...document.querySelectorAll("[data-src]")].filter(cb=>cb.checked).map(cb=>cb.dataset.src);
