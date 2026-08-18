@@ -102,9 +102,12 @@ const ENTRY_TYPES=["article","book","inproceedings","conference","incollection",
 
 // German words are listed in their key-transliterated form (makeKey transliterates the
 // title before word extraction), so "über" is spelled "ueber" here.
-const STOPWORDS = new Set(("a an and are as at be by de do does die for from has he in is it its of on or "+
+const STOPWORDS = new Set(("a an and are as at be by das de do does die ein einen for from has he in is it its of on or "+
   "that the to ueber was were will with we our this these those an via using toward towards "+
   "into over under about between among").split(" "));
+// Skipped when picking a citation key's {word}, but NOT lowercased by titleCase:
+// "I" is a pronoun and a part number ("Part I"), so a title must keep its capital.
+const KEY_STOPWORDS = new Set([...STOPWORDS, "i"]);
 // Common misspelled field names → their correct name (for one-click autocorrect).
 const FIELD_TYPOS = { dio:"doi", doy:"doi", tolume:"volume", vol:"volume", months:"month",
   jounal:"journal", jornal:"journal", titel:"title", autor:"author", auther:"author",
@@ -256,8 +259,24 @@ function parseBib(text){
 }
 
 /* ---------- 4. LINTER -------------------------------------- */
+// Keys of a duplicate group, listed for a one-line message: at most `max` of
+// them by name, the rest as a count, so a DOI shared by 20 entries stays short.
+function keyList(list,max=3){
+  const keys=list.map(x=>`"${x.key}"`);
+  return keys.length<=max ? keys.join(", ")
+    : keys.slice(0,max).join(", ")+` and ${keys.length-max} more`;
+}
 function lintAll(entries){
-  const keySeen={}, doiSeen={};
+  // Duplicate groups are collected up front rather than while walking the
+  // entries, so BOTH sides of a duplicate get the finding instead of only the
+  // later one. Filtering by "Duplicate key/DOI/entry" then lists every entry
+  // involved, which is how you spot an entry's counterpart.
+  const keyGroups=new Map(), doiGroups=new Map();
+  for(const x of entries){
+    const push=(map,k)=>{ const g=map.get(k); if(g) g.push(x); else map.set(k,[x]); };
+    push(keyGroups,x.key.toLowerCase());
+    if(x.fields.doi) push(doiGroups,normDoi(x.fields.doi));
+  }
   // Fuzzy duplicate detection (computed first — it feeds the key suggestions
   // below): same first author + near-identical title means the same work is
   // probably cited under two keys. Distinct `number` fields exempt numbered
@@ -265,6 +284,7 @@ function lintAll(entries){
   // ("Smith, Ann" vs "Smith, Bob") exempt homonymous authors.
   const DUP_TITLE_SIM=0.85;
   const dupOf=new Map();   // later entry → earlier entry it duplicates
+  const dupPartners=new Map();   // entry → every entry it pairs with, both ways
   if(CONFIG.checks.detectDuplicateEntries){
     const buckets=new Map();   // first-author last name → entries seen so far
     for(const x of entries){
@@ -281,6 +301,10 @@ function lintAll(entries){
       bucket.push({e:x,first,title,num});
       buckets.set(first.last,bucket);
     }
+    // Mirror each later→earlier link so the earlier entry is flagged too. Entry
+    // order is preserved, so a partner list reads the way the file does.
+    const link=(a,b)=>{ const g=dupPartners.get(a); if(g) g.push(b); else dupPartners.set(a,[b]); };
+    for(const x of entries){ const prev=dupOf.get(x); if(prev){ link(prev,x); link(x,prev); } }
   }
   // Collision-free styled-key suggestions (JabRef-style disambiguation): an
   // entry whose key already matches its generated key keeps it; every other
@@ -297,7 +321,7 @@ function lintAll(entries){
       const base=makeKey(x);
       if(!base) continue;
       if(x.key.toLowerCase()===base.toLowerCase()){ claimed.add(base.toLowerCase()); suggestedKey.set(x,x.key); }
-      else if(!dupOf.has(x)) pending.push([x,base]);
+      else if(!dupPartners.has(x)) pending.push([x,base]);
     }
     for(const [x,base] of pending){
       let cand=base;
@@ -423,8 +447,9 @@ function lintAll(entries){
       }
     }
     // protected words not braced in a title or venue name — case-insensitive,
-    // matching what the formatter (protectWordsInValue) rewrites, so every silent
-    // casing change the export would make is also surfaced as a lint issue
+    // one warning per word so each can be braced on its own. The serializer no
+    // longer braces them for you, so the export shows exactly the words accepted
+    // here (Title-Case export is the one exception; see serializeEntry).
     for(const pf of PROTECTED_FIELDS){
       const pv=e.fields[pf];
       // bare values (macros/concats) are serialized verbatim and never braced
@@ -433,7 +458,7 @@ function lintAll(entries){
         const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
         if(re.test(pv))
           add("warn",`"${w}" in ${pf} is not brace-protected (casing may be lost)`,"{"+w+"}",
-            [{label:"Brace it",kind:"setField",field:pf,value:protectWordsInValue(pv),auto:true}]);
+            [{label:"Brace it",kind:"protectWord",field:pf,word:w,auto:true}]);
       }
     }
     // ampersands — matching what the serializer writes on export, so a bare "&"
@@ -456,20 +481,23 @@ function lintAll(entries){
           [{label:`Rename key → ${want}`,kind:"setKey",value:want,auto:!!CONFIG.autofix.renameKeys}]);
     }
     if(ch.detectDuplicateKeys){
-      const lk=e.key.toLowerCase();
-      if(keySeen[lk]) add("err",`Duplicate citation key "${e.key}"`);
-      keySeen[lk]=true;
+      const shared=keyGroups.get(e.key.toLowerCase())||[];
+      if(shared.length>1)
+        add("err",`Duplicate citation key "${e.key}" (${shared.length} entries share it)`);
     }
     if(ch.detectDuplicateDOIs && e.fields.doi){
       const d=normDoi(e.fields.doi);
-      if(doiSeen[d]) add("warn",`Duplicate DOI "${d}" (also in ${doiSeen[d]})`);
-      else doiSeen[d]=e.key;
+      const others=(doiGroups.get(d)||[]).filter(x=>x!==e);
+      if(others.length) add("warn",`Duplicate DOI "${d}" (also in ${keyList(others)})`);
     }
-    if(ch.detectDuplicateEntries && dupOf.has(e)){
-      const other=dupOf.get(e);
-      add("warn",`Possible duplicate of "${other.key}" (same first author, similar title)`,"",
-        [{label:`Merge into "${other.key}"`,kind:"mergeInto",target:other.key},
-         {label:"Delete this entry",kind:"deleteEntry"}]);
+    // One finding per partner, so each gets its own "Merge into …" button. The
+    // delete button rides on the first only — it means the same thing for all.
+    if(ch.detectDuplicateEntries && dupPartners.has(e)){
+      dupPartners.get(e).forEach((other,i)=>{
+        const acts=[{label:`Merge into "${other.key}"`,kind:"mergeInto",target:other.key}];
+        if(i===0) acts.push({label:"Delete this entry",kind:"deleteEntry"});
+        add("warn",`Possible duplicate of "${other.key}" (same first author, similar title)`,"",acts);
+      });
     }
     const vIssue=verificationIssue(e);
     if(vIssue) add(vIssue.sev,vIssue.msg);
@@ -543,7 +571,7 @@ function firstMeaningfulWord(title){
   if(!title) return "";
   const words=title.replace(/[{}]/g,"").replace(/[^A-Za-z0-9\s-]/g," ").split(/\s+/).filter(Boolean);
   for(const w of words){
-    if(CONFIG.keyStyle.stripStopwords && STOPWORDS.has(w.toLowerCase())) continue;
+    if(CONFIG.keyStyle.stripStopwords && KEY_STOPWORDS.has(w.toLowerCase())) continue;
     return w;
   }
   return words[0]||"";
@@ -642,9 +670,11 @@ function fieldValueForWrite(field,value){
   const v=String(value==null?"":value);
   return CONFIG.checks.escapeAmpersand && ampEscapable(field) ? escapeAmpersands(v) : v;
 }
-function protectWordsInValue(value){
+// `words` restricts the rewrite to a subset of CONFIG.protectedWords, so the
+// per-word "Brace it" fix braces only the word its warning is about.
+function protectWordsInValue(value,words){
   let t=value;
-  for(const w of CONFIG.protectedWords){
+  for(const w of (words||CONFIG.protectedWords)){
     // case-insensitive match, but always write back the canonical casing of the
     // protected word — so Title-casing can never alter it (DNA stays DNA, not Dna)
     const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
@@ -733,8 +763,11 @@ function serializeEntry(e,useFixedKey,overrideKey){
     // verbatim and unquoted — bracing them would change their meaning.
     const bare=!!(e.bare&&e.bare[fn]);
     if(!bare){
-      if(fn==="title" && F.titlecaseTitles) v=titleCase(v);
-      if(PROTECTED_FIELDS.includes(fn)) v=protectWordsInValue(v);
+      // Title-Casing would mangle protected words (DNA → Dna), so they are
+      // re-protected right after it — the only bracing the serializer does on
+      // its own. Otherwise protected fields are written exactly as stored, so
+      // bracing one word stays one word instead of being re-applied to all.
+      if(fn==="title" && F.titlecaseTitles) v=protectWordsInValue(titleCase(v));
       if(CONFIG.checks.escapeAmpersand && ampEscapable(fn)) v=escapeAmpersands(v);
       if(fn==="doi" && CONFIG.checks.doiFormat) v=normDoi(v);
       if(fn==="pages" && CONFIG.checks.requirePageRangeDash)
@@ -978,7 +1011,7 @@ function importedVerifyNoteResolved(e,v,note){
   m=n.match(/^Journal\/venue: file=".*" vs .*="(.+)"$/);
   if(m) return entryVenue(e) && journalMatch(entryVenue(e),m[1]);
   m=n.match(/^Journal abbreviated: file=".*" vs full name "(.+)"$/);
-  if(m) return entryVenue(e) && journalMatch(entryVenue(e),m[1]) && !journalLooksAbbreviated(entryVenue(e));
+  if(m) return entryVenue(e) && journalMatch(entryVenue(e),m[1]) && !venueIsAbbreviationOf(entryVenue(e),m[1]);
   m=n.match(/^Missing (?:journal|journaltitle|booktitle); found .*="(.+)"$/);
   if(m) return entryVenue(e) && journalMatch(entryVenue(e),m[1]);
   m=n.match(/^Missing title; found "(.+)"$/);
@@ -1689,8 +1722,7 @@ async function verifyEntry(e){
       }else if(!journalMatch(efJournal,dbJournal)){
         out.notes.push(`Journal/venue: file="${efJournal}" vs ${r.source}="${dbJournal}"`);
         if(safeFixes) addFix(jfield,dbJournal,`Set ${jfield} → ${dbJournal}`);
-      }else if(journalLooksAbbreviated(efJournal) && !journalLooksAbbreviated(dbJournal)
-               && dbJournal.length>efJournal.length && dbJournal.toLowerCase()!==efJournal.toLowerCase()){
+      }else if(venueIsAbbreviationOf(efJournal,dbJournal)){
         // Same journal, but the file uses an abbreviation and the lookup spells it out.
         out.notes.push(`Journal abbreviated: file="${efJournal}" vs full name "${dbJournal}"`);
         if(safeFixes) addFix(jfield,dbJournal,`Expand ${jfield} → ${dbJournal}`,true);
@@ -1875,6 +1907,37 @@ function journalMatch(a,b){
 // "J. Mach. Learn. Res.") — a word immediately followed by a period.
 function journalLooksAbbreviated(s){
   return /[A-Za-z]\.(\s|$)/.test(String(s||"").replace(/[{}]/g,""));
+}
+/* True when `short` is `long` written in abbreviated form. Two styles count: the
+   dotted one above, and the dotless NLM style that BibTeX exported from PubMed and
+   publisher sites uses ("Phys Rev Lett", "PLoS Comput Biol", "J Comput Biol") —
+   which carries no dots to detect, so it is matched against the full name instead.
+   Callers check journalMatch() first, so both names are already the same venue. */
+function venueIsAbbreviationOf(short,long){
+  const s=cleanField(short), l=cleanField(long);
+  if(!s || !l || l.length<=s.length || s.toLowerCase()===l.toLowerCase()) return false;
+  if(journalLooksAbbreviated(l)) return false;   // the looked-up name is abbreviated too
+  return journalLooksAbbreviated(s) || venueWordsTruncate(s,l);
+}
+/* Every word of `short` lines up, in order, with a word of `long` it equals or
+   truncates, and at least one is a real truncation. The ordering and the
+   truncation requirement are what keep acronyms out ("NeurIPS", "ICML" prefix
+   nothing) along with names that are merely shorter ("Nature" vs "Nature
+   Communications", "arXiv" vs "arXiv preprint" — no word is cut short). */
+function venueWordsTruncate(short,long){
+  const a=jWords(short), b=jWords(long);
+  if(!a.length || !b.length) return false;
+  let next=0, truncations=0;
+  for(const w of a){
+    let at=-1;
+    for(let j=next;j<b.length;j++){
+      if(b[j]===w){ at=j; break; }
+      if(b[j].length>w.length && b[j].startsWith(w)){ at=j; truncations++; break; }
+    }
+    if(at<0) return false;
+    next=at+1;
+  }
+  return truncations>0;
 }
 // Which field a looked-up venue should populate. Prefer whichever the entry already
 // uses; when none is present, pick by type so proceedings get booktitle, not journal.
@@ -2278,6 +2341,15 @@ function mutateEntry(e,act){
   const unbare=f=>{ if(e.bare) delete e.bare[f]; };
   switch(act.kind){
     case "setField": e.fields[act.field]=fieldValueForWrite(act.field,act.value); unbare(act.field); return true;
+    // Braces one protected word, recomputed from the CURRENT value — a stored
+    // value would be a snapshot, so auto-fixing two words in the same field
+    // would have the second overwrite the first one's braces.
+    case "protectWord":{
+      const cur=e.fields[act.field];
+      if(cur==null || (e.bare&&e.bare[act.field])) return false;
+      const next=protectWordsInValue(cur,[act.word]);
+      if(next===cur) return false;
+      e.fields[act.field]=fieldValueForWrite(act.field,next); unbare(act.field); return true; }
     case "removeField": delete e.fields[act.field]; unbare(act.field); return true;
     case "renameField":{
       const v=e.fields[act.field];
