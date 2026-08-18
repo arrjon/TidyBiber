@@ -27,12 +27,14 @@ const DEFAULT_CONFIG = {
   optionalFields: ["volume","number","pages","month","doi","url","editor",
     "publisher","series","address","edition","organization","school","institution","type","keywords",
     "booktitle","journal","location","articleno","numpages","issue","chapter"],
-  // Words that must keep exact casing — protected with {braces} in titles.
+  // Words that must keep exact casing — protected with {braces} in titles and
+  // venue names (see PROTECTED_FIELDS); they may sit inside a longer name too,
+  // as "PLoS" does in "PLoS ONE".
   protectedWords: ["Bayesian","Gaussian","Markov","Monte Carlo","Euler","Newton",
     "Fourier","Hilbert","Lipschitz","Gibbs","Poisson","Laplace","Hessian","Jacobian",
     "Riemann","Lagrangian","Hamiltonian","COVID-19","DNA","RNA","mRNA","CRISPR","Akaike",
     "AIC","BIC","AI","ML","GPU","CPU","GPT","CNN","RNN","LSTM",
-    "SIAM","JMLR","ICML","ICLR","MCMC","IEEE"],
+    "SIAM","JMLR","ICML","ICLR","MCMC","IEEE","PLoS"],
   // Citation key style: default = LastnameYEARword ; templated otherwise.
   keyStyle: {
     mode: "default",            // "default" | "template" | "off"
@@ -416,15 +418,18 @@ function lintAll(entries){
             [{label:"Convert to Title Case",kind:"setField",field:"title",value:fixed}]);
       }
     }
-    // protected words not braced in title — case-insensitive, matching what the
-    // formatter (protectWordsInTitle) rewrites, so every silent casing change
-    // the export would make is also surfaced as a lint issue
-    if(e.fields.title){
+    // protected words not braced in a title or venue name — case-insensitive,
+    // matching what the formatter (protectWordsInValue) rewrites, so every silent
+    // casing change the export would make is also surfaced as a lint issue
+    for(const pf of PROTECTED_FIELDS){
+      const pv=e.fields[pf];
+      // bare values (macros/concats) are serialized verbatim and never braced
+      if(!pv || (e.bare&&e.bare[pf])) continue;
       for(const w of CONFIG.protectedWords){
         const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
-        if(re.test(e.fields.title))
-          add("warn",`"${w}" in title is not brace-protected (casing may be lost)`,"{"+w+"}",
-            [{label:"Brace it",kind:"setField",field:"title",value:protectWordsInTitle(e.fields.title),auto:true}]);
+        if(re.test(pv))
+          add("warn",`"${w}" in ${pf} is not brace-protected (casing may be lost)`,"{"+w+"}",
+            [{label:"Brace it",kind:"setField",field:pf,value:protectWordsInValue(pv),auto:true}]);
       }
     }
     // citation key style — the suggested key is pre-disambiguated, so renaming
@@ -589,8 +594,12 @@ function firstAuthorLastFromName(a){
 }
 
 /* ---------- 6. FORMATTER / SERIALIZER ---------------------- */
-function protectWordsInTitle(title){
-  let t=title;
+/* Fields whose values get protected-word bracing: the title plus the venue
+   names, where a style's casing rules would otherwise mangle "PLoS ONE" or
+   "IEEE Transactions on Signal Processing". */
+const PROTECTED_FIELDS=["title","journal","journaltitle","booktitle"];
+function protectWordsInValue(value){
+  let t=value;
   for(const w of CONFIG.protectedWords){
     // case-insensitive match, but always write back the canonical casing of the
     // protected word — so Title-casing can never alter it (DNA stays DNA, not Dna)
@@ -680,10 +689,8 @@ function serializeEntry(e,useFixedKey,overrideKey){
     // verbatim and unquoted — bracing them would change their meaning.
     const bare=!!(e.bare&&e.bare[fn]);
     if(!bare){
-      if(fn==="title"){
-        if(F.titlecaseTitles) v=titleCase(v);
-        v=protectWordsInTitle(v);
-      }
+      if(fn==="title" && F.titlecaseTitles) v=titleCase(v);
+      if(PROTECTED_FIELDS.includes(fn)) v=protectWordsInValue(v);
       if(fn==="doi" && CONFIG.checks.doiFormat) v=normDoi(v);
       if(fn==="pages" && CONFIG.checks.requirePageRangeDash)
         v=canonicalPages(v);
@@ -699,7 +706,7 @@ function serializeEntry(e,useFixedKey,overrideKey){
 }
 function titleCase(s){
   // Leave {braced} segments untouched; Title-Case the rest. Stopwords stay lowercase
-  // except the very first word. (Protected words are then re-cased by protectWordsInTitle.)
+  // except the very first word. (Protected words are then re-cased by protectWordsInValue.)
   let first=true;
   return s.replace(/(\{[A-Za-z]\}[A-Za-z]+(?:['’\-][A-Za-z]+)*)|(\{[^{}]*\})|([^{}]+)/g,(m,protectedHead,braced,free)=>{
     if(protectedHead){ first=false; return protectedHead; }
@@ -1964,7 +1971,7 @@ function autoFixTooltip(entries){
       else if(/Page range (uses single dash|should use BibTeX double dash)/i.test(msg)) addType("page-range dashes");
       else if(/DOI should be bare/i.test(msg)) addType("DOI URL/prefix cleanup");
       else if(/Month must be an integer/i.test(msg)) addType("month names/abbreviations");
-      else if(/title is not brace-protected/i.test(msg)) addType("protected title words");
+      else if(/is not brace-protected/i.test(msg)) addType("protected words in titles/venues");
       else addType(msg.replace(/\s+/g," ").trim());
     }
     if(autoVerifyFixes(e).length) addType("verified DOI additions/updates");
@@ -2581,7 +2588,7 @@ function buildConfigUI(){
   </div></details>
 
   <details class="cfg"><summary>Protected words (literal casing)</summary><div class="inner">
-    <p class="hint">These are wrapped in <code class="k">{ }</code> inside titles so BibTeX keeps their casing. One per line or comma-separated.</p>
+    <p class="hint">These are wrapped in <code class="k">{ }</code> inside titles and journal/booktitle names so BibTeX keeps their casing — including when they are only part of the name (<code class="k">PLoS ONE</code>). One per line or comma-separated.</p>
     <textarea id="cf_protect" rows="4">${esc(C.protectedWords.join(", "))}</textarea>
   </div></details>
 
