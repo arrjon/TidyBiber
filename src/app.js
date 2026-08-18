@@ -100,8 +100,10 @@ const DEFAULT_CONFIG = {
 };
 const ENTRY_TYPES=["article","book","inproceedings","conference","incollection","inbook","phdthesis","techreport","misc"];
 
+// German words are listed in their key-transliterated form (makeKey transliterates the
+// title before word extraction), so "über" is spelled "ueber" here.
 const STOPWORDS = new Set(("a an and are as at be by de do does die for from has he in is it its of on or "+
-  "that the to was were will with we our this these those an via using toward towards "+
+  "that the to ueber was were will with we our this these those an via using toward towards "+
   "into over under about between among").split(" "));
 // Common misspelled field names → their correct name (for one-click autocorrect).
 const FIELD_TYPOS = { dio:"doi", doy:"doi", tolume:"volume", vol:"volume", months:"month",
@@ -811,6 +813,7 @@ function exportReport(){
     "Summary",
     `- Entries: ${sorted.length}`,
     `- Entries with open problems: ${problemEntries.length}`,
+    `- Entries marked resolved: ${sorted.filter(e=>e._resolved).length}`,
     `- Verification checked: ${checked}`,
     `- Verification unchecked: ${sorted.length-checked}`,
     ""
@@ -840,41 +843,53 @@ function exportReport(){
   appendReportCache(lines,sorted);
   return lines.join("\n")+"\n";
 }
+/* The cache carries the state that cannot be recovered from the .bib file itself:
+   online verification records and the user's "Resolved" marks. An entry is listed
+   when it has either one. */
+function hasVerifyRecord(e){ return !!(e._verify && e._verify.status && e._verify.status!=="unchecked"); }
 function appendReportCache(lines,entries){
   const cached=entries
-    .filter(e=>e._verify&&e._verify.status&&e._verify.status!=="unchecked")
-    .map(e=>({...reportEntryIdentity(e), verify:e._verify}));
+    .filter(e=>e._resolved || hasVerifyRecord(e))
+    .map(e=>{
+      const item=reportEntryIdentity(e);
+      if(hasVerifyRecord(e)) item.verify=e._verify;
+      if(e._resolved) item.resolved=true;
+      return item;
+    });
   lines.push(
     "",
     "Verification cache",
-    "The block below lets TidyBiber import these online verification results later.",
+    "The block below lets TidyBiber import these verification results and resolved marks later.",
     REPORT_CACHE_START,
-    JSON.stringify({version:1, generatedAt:new Date().toISOString(), entries:cached},null,2),
+    JSON.stringify({version:2, generatedAt:new Date().toISOString(), entries:cached},null,2),
     REPORT_CACHE_END
   );
 }
 function importReport(text){
   const payload=readReportCache(text);
   if(!payload) return {ok:false, reason:"No TidyBiber verification cache found in this report."};
-  const cached=(payload.entries||[]).filter(x=>x&&x.verify&&x.verify.status);
-  if(!cached.length) return {ok:false, reason:"This report does not contain any saved verification results."};
+  const cached=(payload.entries||[]).filter(x=>x&&((x.verify&&x.verify.status)||x.resolved));
+  if(!cached.length) return {ok:false, reason:"This report does not contain any saved verification results or resolved marks."};
   const used=new Set();
-  let matched=0, cleared=0;
+  let matched=0, cleared=0, resolved=0;
   for(const item of cached){
     const e=findReportImportMatch(item,used);
     if(!e) continue;
-    const fresh=refreshImportedVerify(e,JSON.parse(JSON.stringify(item.verify)));
-    e._verify=fresh.verify;
-    cleared+=fresh.cleared;
+    if(item.verify&&item.verify.status){
+      const fresh=refreshImportedVerify(e,JSON.parse(JSON.stringify(item.verify)));
+      e._verify=fresh.verify;
+      cleared+=fresh.cleared;
+    }
+    // Restore a mark, never clear one: an entry can be cached for its verification
+    // alone, and the user may have marked it resolved since the report was written.
+    if(item.resolved && !e._resolved){ e._resolved=true; resolved++; }
     used.add(e);
     matched++;
   }
-  if(!matched) return {ok:false, reason:"No saved verification results matched the currently loaded entries."};
-  if(matched){
-    lintAll(ENTRIES);
-    render();
-  }
-  return {ok:true, matched, total:cached.length, cleared};
+  if(!matched) return {ok:false, reason:"No saved report entries matched the currently loaded entries."};
+  lintAll(ENTRIES);
+  render();
+  return {ok:true, matched, total:cached.length, cleared, resolved};
 }
 function readReportCache(text){
   const start=String(text||"").indexOf(REPORT_CACHE_START);
@@ -1052,7 +1067,7 @@ function reportEntryHasProblem(e){
 function reportEntryHeader(e){
   const title=(e.fields.title||"").replace(/[{}]/g,"").trim()||"(no title)";
   const year=(e.fields.year||e.fields.date||"").replace(/[{}]/g,"").trim();
-  return `${e.key} (${e.type}${year?`, ${year}`:""}) - ${title}`;
+  return `${e.key} (${e.type}${year?`, ${year}`:""}) - ${title}${e._resolved?" [marked resolved]":""}`;
 }
 function appendVerificationReport(lines,e){
   const v=e._verify;
@@ -1951,11 +1966,12 @@ function entryLetter(e){
   const c=String(e&&e.key||"").trim().charAt(0).toUpperCase();
   return /^[A-Z]$/.test(c) ? c : "#";
 }
-/* Dynamic issue filters: sort each lint issue into a broad, human-readable bucket.
+/* Dynamic issue filters: sort each finding into a broad, human-readable bucket.
    Only buckets actually present in the loaded library become chips beneath the
    toolbar, so a user can jump straight to e.g. every duplicate key or page-range
-   problem without typing a search. First matching category wins; "other" catches
-   anything unclassified. */
+   problem without typing a search. Categories are NOT exclusive — a finding can
+   land in several, and an entry is listed under every bucket its findings touch.
+   "other" is the fallback for a lint message no category claims. */
 const ISSUE_CATEGORIES=[
   {key:"required",   label:"Missing field",          re:/^Missing required field|^Missing journal; DOI\/URL looks like arXiv/i},
   {key:"unknown",    label:"Unexpected field",       re:/^Unexpected field/i},
@@ -1973,17 +1989,57 @@ const ISSUE_CATEGORIES=[
   {key:"amp",        label:"Ampersand",              re:/^Ampersand in/i},
   {key:"type",       label:"Unknown type",           re:/^Unknown entry type/i},
   {key:"eventtitle", label:"eventtitle → booktitle", re:/eventtitle/i},
+  // Verification findings. These are matched against every problem note of the
+  // entry's verification record as well as against the "Verification: …" lint
+  // message, so an entry whose lookup flagged three things shows up under all
+  // three chips instead of only the first one. The optional "Verification: "
+  // prefix in each pattern is what makes the same regex serve both.
   {key:"retracted",  label:"Retracted",              re:/RETRACTED/},
-  {key:"verify",     label:"Verification",           re:/^Verification/i},
+  {key:"vwrongpaper",label:"Wrong paper?",           re:/DOI resolves to a different paper|mismatch\/fabrication|^(?:Verification: )?Low title similarity/i},
+  {key:"vauthor",    label:"Author mismatch",        re:/^(?:Verification: )?(?:First author: |Author list )/i},
+  {key:"vnames",     label:"Abbreviated names",      re:/^(?:Verification: )?(?:Author names abbreviated|Journal abbreviated)/i},
+  {key:"vyear",      label:"Year mismatch",          re:/^(?:Verification: )?Year: file=/i},
+  {key:"vvenue",     label:"Venue mismatch",         re:/^(?:Verification: )?Journal\/venue: file=/i},
+  {key:"vpages",     label:"Pages mismatch",         re:/^(?:Verification: )?Pages: file=/i},
+  {key:"vdoi",       label:"DOI mismatch",           re:/^(?:Verification: )?DOI differs/i},
+  {key:"vmissing",   label:"Missing vs source",      re:/^(?:Verification: )?Missing [A-Za-z]+; found/i},
+  {key:"vurl",       label:"Dead link",              re:/^(?:Verification: )?URL (?:unreachable|timed out)/i},
+  {key:"vpreprint",  label:"Preprint",               re:/^(?:Verification: )?(?:Published version|Preprint —)|preprint DOI/i},
+  {key:"verror",     label:"Lookup failed",          re:/^Verification error/i},
   {key:"other",      label:"Other",                  re:/./},
 ];
-function issueCategoryKey(issue){
-  const msg=(issue&&issue.msg)||"";
-  const c=ISSUE_CATEGORIES.find(c=>c.re.test(msg));
-  return c?c.key:"other";
+// Every category a message belongs to, "other" excluded (it is a fallback, not a match).
+function messageCategoryKeys(msg){
+  const s=String(msg||"");
+  return ISSUE_CATEGORIES.filter(c=>c.key!=="other" && c.re.test(s)).map(c=>c.key);
+}
+/* Every category an entry falls under → the worst severity contributing to it.
+   Built from the lint issues plus each individual verification problem note, so a
+   lookup that flagged both a year mismatch and a dead link puts the entry under
+   both chips — the derived "Verification: …" lint issue only carries the first. */
+function entryIssueCategories(e){
+  const out=new Map();
+  if(e._resolved) return out;
+  const add=(key,sev)=>{ if(out.get(key)!=="err") out.set(key,sev); };
+  for(const is of e.issues||[]){
+    const keys=messageCategoryKeys(is.msg);
+    for(const k of (keys.length?keys:["other"])) add(k,is.sev==="err"?"err":"warn");
+  }
+  const v=e._verify;
+  if(v && v.status==="found"){
+    // Extra notes inherit the severity of the entry's verification issue; they get
+    // no "other" fallback, since the first note already reaches it as a lint issue.
+    const sev=(verificationIssue(e)||{}).sev==="err" ? "err" : "warn";
+    for(const note of v.notes||[]){
+      if(!VERIFY_PROBLEM_RE.test(note)) continue;
+      for(const k of messageCategoryKeys(note)) add(k,sev);
+    }
+    if(v.urlStatus && !v.urlStatus.ok) add("vurl",sev);
+  }
+  return out;
 }
 function entryHasIssueCategory(e,key){
-  return !e._resolved && (e.issues||[]).some(is=>issueCategoryKey(is)===key);
+  return entryIssueCategories(e).has(key);
 }
 /* the entries currently shown, honouring the status filter, the issue filter and the search box */
 function filteredEntries(){
@@ -2063,25 +2119,23 @@ function renderEntries(){
     if(e._verify) paintVerify(e);
   }
 }
-/* Build the dynamic issue-filter chips from whatever issues the library actually
-   has. Each chip counts the ENTRIES carrying that issue type (not total issues),
-   respects resolved entries, and toggles a standalone filter. */
+/* Build the dynamic issue-filter chips from whatever findings the library actually
+   has. Each chip counts the ENTRIES carrying that finding (not total issues), and
+   because categories overlap an entry can be counted under several chips. Resolved
+   entries are excluded; clicking a chip toggles a standalone filter. */
 function renderIssueFilters(){
   const bar=$("#issuebar"); if(!bar) return;
   const counts=new Map();  // key -> {label, count, err}
   for(const e of ENTRIES){
-    if(e._resolved) continue;
-    const seen=new Set();
-    for(const is of e.issues||[]){
-      const key=issueCategoryKey(is);
+    for(const [key,sev] of entryIssueCategories(e)){
       let rec=counts.get(key);
       if(!rec){
         const cat=ISSUE_CATEGORIES.find(c=>c.key===key);
         rec={label:(cat&&cat.label)||key, count:0, err:false};
         counts.set(key,rec);
       }
-      if(is.sev==="err") rec.err=true;
-      if(!seen.has(key)){ rec.count++; seen.add(key); }
+      rec.count++;                       // one entry counts once per category
+      if(sev==="err") rec.err=true;
     }
   }
   if(CUR_ISSUE && !counts.has(CUR_ISSUE)) CUR_ISSUE="";   // selection no longer applies
@@ -2502,7 +2556,7 @@ $("#reportFile").onchange=e=>{
   r.onload=()=>{
     const res=importReport(r.result);
     if(!res.ok) toast(res.reason);
-    else toast(`Imported verification for ${res.matched}/${res.total} entr${res.total===1?"y":"ies"}${res.cleared?`; cleared ${res.cleared} stale finding${res.cleared===1?"":"s"}`:""}`);
+    else toast(`Imported ${res.matched}/${res.total} saved entr${res.total===1?"y":"ies"}${res.resolved?`; restored ${res.resolved} resolved mark${res.resolved===1?"":"s"}`:""}${res.cleared?`; cleared ${res.cleared} stale finding${res.cleared===1?"":"s"}`:""}`);
     e.target.value="";
   };
   r.readAsText(f);
