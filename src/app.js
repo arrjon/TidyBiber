@@ -508,7 +508,7 @@ function lintAll(entries){
   }
   return entries;
 }
-const VERIFY_PROBLEM_RE=/mismatch|differs|fabrication|resolves to a different|Missing|Year:|author:|Author list|Journal\/venue:|abbreviated|Pages:|unreachable|timed out|Published version|Preprint|RETRACTED/i;
+const VERIFY_PROBLEM_RE=/mismatch|differs|fabrication|resolves to a different|Missing|Year:|author:|Author list|Journal\/venue:|abbreviated|Pages:|unreachable|timed out|Published version|Preprint|RETRACTED|found but not suggested/i;
 /* The findings that say the entry cites the wrong work, rather than describing the
    right one imprecisely: a retraction, a DOI that resolves to another paper, a title
    the source barely recognises. Those are errors — a stale page range is a warning. */
@@ -2124,7 +2124,8 @@ function entryLetter(e){
    (match) — the latter for buckets like "Missing DOI" that describe a state no
    lint message reports. */
 // Types that normally carry a DOI. Books, theses and @misc routinely have none,
-// so listing them under "Missing DOI" would bury the entries worth fixing.
+// so listing them under "Missing DOI" would bury the entries worth fixing — except
+// when they carry a url, which usually points at something registered with a DOI.
 const DOI_EXPECTED_TYPES=new Set(["article","inproceedings","conference","incollection","inbook"]);
 const ISSUE_CATEGORIES=[
   {key:"required",   label:"Missing field",          re:/^Missing required field|^Missing journal; DOI\/URL looks like arXiv/i},
@@ -2137,7 +2138,7 @@ const ISSUE_CATEGORIES=[
   {key:"date",       label:"Date field",             re:/date field|and date \(|Redundant date/i},
   {key:"pages",      label:"Page range",             re:/^Page range/i},
   {key:"doi",        label:"DOI format",             re:/^DOI should be bare|canonical DOI/i},
-  {key:"nodoi",      label:"Missing DOI",            match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim()},
+  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>!String(e.fields.doi||"").trim() && (DOI_EXPECTED_TYPES.has(e.type) || !!String(e.fields.url||"").trim())},
   {key:"month",      label:"Month format",           re:/^Month must be an integer/i},
   {key:"protected",  label:"Protected words",        re:/not brace-protected/i},
   {key:"allcaps",    label:"ALL-CAPS title",         re:/^Title is ALL-CAPS/i},
@@ -2157,9 +2158,10 @@ const ISSUE_CATEGORIES=[
   {key:"vvenue",     label:"Venue mismatch",         re:/^(?:Verification: )?Journal\/venue: file=/i},
   {key:"vpages",     label:"Pages mismatch",         re:/^(?:Verification: )?Pages: file=/i},
   {key:"vdoi",       label:"DOI mismatch",           re:/^(?:Verification: )?DOI differs/i},
+  {key:"vnodoisug",  label:"Unconfirmed DOI",        re:/^(?:Verification: )?(?:Possible|Different) DOI found but not suggested/i},
   {key:"vmissing",   label:"Missing vs source",      re:/^(?:Verification: )?Missing [A-Za-z]+; found/i},
   {key:"vurl",       label:"Dead link",              re:/^(?:Verification: )?URL (?:unreachable|timed out)/i},
-  {key:"vpreprint",  label:"Preprint",               re:/^(?:Verification: )?(?:Published version|Preprint —)|preprint DOI/i},
+  {key:"vpreprint",  label:"Preprint",               re:/^(?:Verification: )?(?:Published version|Preprint —|DOI is a preprint DOI)/i},
   {key:"verror",     label:"Lookup failed",          re:/^Verification error/i},
   {key:"other",      label:"Other",                  re:/./},
 ];
