@@ -2124,8 +2124,7 @@ function entryLetter(e){
    (match) — the latter for buckets like "Missing DOI" that describe a state no
    lint message reports. */
 // Types that normally carry a DOI. Books, theses and @misc routinely have none,
-// so listing them under "Missing DOI" would bury the entries worth fixing — except
-// when they carry a url, which usually points at something registered with a DOI.
+// so listing them under "Missing DOI/URL" would bury the entries worth fixing.
 const DOI_EXPECTED_TYPES=new Set(["article","inproceedings","conference","incollection","inbook"]);
 const ISSUE_CATEGORIES=[
   {key:"required",   label:"Missing field",          re:/^Missing required field|^Missing journal; DOI\/URL looks like arXiv/i},
@@ -2138,7 +2137,9 @@ const ISSUE_CATEGORIES=[
   {key:"date",       label:"Date field",             re:/date field|and date \(|Redundant date/i},
   {key:"pages",      label:"Page range",             re:/^Page range/i},
   {key:"doi",        label:"DOI format",             re:/^DOI should be bare|canonical DOI/i},
-  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>!String(e.fields.doi||"").trim() && (DOI_EXPECTED_TYPES.has(e.type) || !!String(e.fields.url||"").trim())},
+  // Only entries with no way to reach the work at all: a url is an acceptable
+  // stand-in for a DOI (many proceedings register no DOI), so it clears the bucket.
+  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim() && !String(e.fields.url||"").trim()},
   {key:"month",      label:"Month format",           re:/^Month must be an integer/i},
   {key:"protected",  label:"Protected words",        re:/not brace-protected/i},
   {key:"allcaps",    label:"ALL-CAPS title",         re:/^Title is ALL-CAPS/i},
