@@ -2119,7 +2119,13 @@ function entryLetter(e){
    toolbar, so a user can jump straight to e.g. every duplicate key or page-range
    problem without typing a search. Categories are NOT exclusive — a finding can
    land in several, and an entry is listed under every bucket its findings touch.
-   "other" is the fallback for a lint message no category claims. */
+   "other" is the fallback for a lint message no category claims.
+   A category matches either a lint/verification message (re) or the entry itself
+   (match) — the latter for buckets like "Missing DOI" that describe a state no
+   lint message reports. */
+// Types that normally carry a DOI. Books, theses and @misc routinely have none,
+// so listing them under "Missing DOI" would bury the entries worth fixing.
+const DOI_EXPECTED_TYPES=new Set(["article","inproceedings","conference","incollection","inbook"]);
 const ISSUE_CATEGORIES=[
   {key:"required",   label:"Missing field",          re:/^Missing required field|^Missing journal; DOI\/URL looks like arXiv/i},
   {key:"unknown",    label:"Unexpected field",       re:/^Unexpected field/i},
@@ -2131,6 +2137,7 @@ const ISSUE_CATEGORIES=[
   {key:"date",       label:"Date field",             re:/date field|and date \(|Redundant date/i},
   {key:"pages",      label:"Page range",             re:/^Page range/i},
   {key:"doi",        label:"DOI format",             re:/^DOI should be bare|canonical DOI/i},
+  {key:"nodoi",      label:"Missing DOI",            match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim()},
   {key:"month",      label:"Month format",           re:/^Month must be an integer/i},
   {key:"protected",  label:"Protected words",        re:/not brace-protected/i},
   {key:"allcaps",    label:"ALL-CAPS title",         re:/^Title is ALL-CAPS/i},
@@ -2159,7 +2166,7 @@ const ISSUE_CATEGORIES=[
 // Every category a message belongs to, "other" excluded (it is a fallback, not a match).
 function messageCategoryKeys(msg){
   const s=String(msg||"");
-  return ISSUE_CATEGORIES.filter(c=>c.key!=="other" && c.re.test(s)).map(c=>c.key);
+  return ISSUE_CATEGORIES.filter(c=>c.key!=="other" && c.re && c.re.test(s)).map(c=>c.key);
 }
 /* Every category an entry falls under → the worst severity contributing to it.
    Built from the lint issues plus each individual verification problem note, so a
@@ -2185,6 +2192,9 @@ function entryIssueCategories(e){
     }
     if(v.urlStatus && !v.urlStatus.ok) add("vurl","warn");
   }
+  // State-based buckets, evaluated on the entry itself: they hold for clean
+  // entries too, so an otherwise flawless article with no DOI still shows up.
+  for(const c of ISSUE_CATEGORIES){ if(c.match && c.match(e)) add(c.key,"warn"); }
   return out;
 }
 function entryHasIssueCategory(e,key){
