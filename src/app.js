@@ -2123,9 +2123,6 @@ function entryLetter(e){
    A category matches either a lint/verification message (re) or the entry itself
    (match) — the latter for buckets like "Missing DOI" that describe a state no
    lint message reports. */
-// Types that normally carry a DOI. Books, theses and @misc routinely have none,
-// so listing them under "Missing DOI/URL" would bury the entries worth fixing.
-const DOI_EXPECTED_TYPES=new Set(["article","inproceedings","conference","incollection","inbook"]);
 const ISSUE_CATEGORIES=[
   {key:"required",   label:"Missing field",          re:/^Missing required field|^Missing journal; DOI\/URL looks like arXiv/i},
   {key:"unknown",    label:"Unexpected field",       re:/^Unexpected field/i},
@@ -2139,9 +2136,10 @@ const ISSUE_CATEGORIES=[
   {key:"doi",        label:"DOI format",             re:/^DOI should be bare|canonical DOI/i},
   // Only entries with no way to reach the work at all: a url is an acceptable
   // stand-in for a DOI (many proceedings register no DOI), so it clears the bucket.
+  // Every entry type is checked — books, theses and reports land here too.
   // An entry whose lookup already turned up the DOI is not "missing" it any more —
   // it moves to "DOI now found" below and appears there only.
-  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim() && !String(e.fields.url||"").trim() && !verifyFoundMissingDoi(e)},
+  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>!String(e.fields.doi||"").trim() && !String(e.fields.url||"").trim() && !verifyFoundMissingDoi(e)},
   // The counterpart bucket: verification found the DOI and offers it as a fix.
   // Matched on the note (and on the derived "Verification: …" lint message) so
   // these entries land here and in no other DOI bucket. Applying the fix fills
