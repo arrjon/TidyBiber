@@ -2139,7 +2139,14 @@ const ISSUE_CATEGORIES=[
   {key:"doi",        label:"DOI format",             re:/^DOI should be bare|canonical DOI/i},
   // Only entries with no way to reach the work at all: a url is an acceptable
   // stand-in for a DOI (many proceedings register no DOI), so it clears the bucket.
-  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim() && !String(e.fields.url||"").trim()},
+  // An entry whose lookup already turned up the DOI is not "missing" it any more —
+  // it moves to "DOI now found" below and appears there only.
+  {key:"nodoi",      label:"Missing DOI/URL",        match:e=>DOI_EXPECTED_TYPES.has(e.type) && !String(e.fields.doi||"").trim() && !String(e.fields.url||"").trim() && !verifyFoundMissingDoi(e)},
+  // The counterpart bucket: verification found the DOI and offers it as a fix.
+  // Matched on the note (and on the derived "Verification: …" lint message) so
+  // these entries land here and in no other DOI bucket. Applying the fix fills
+  // the doi field, the note is pruned, and the entry drops out of the bucket.
+  {key:"vdoifound",  label:"DOI now found",          re:/^(?:Verification: )?Missing DOI; found/i},
   {key:"month",      label:"Month format",           re:/^Month must be an integer/i},
   {key:"protected",  label:"Protected words",        re:/not brace-protected/i},
   {key:"allcaps",    label:"ALL-CAPS title",         re:/^Title is ALL-CAPS/i},
@@ -2160,7 +2167,8 @@ const ISSUE_CATEGORIES=[
   {key:"vpages",     label:"Pages mismatch",         re:/^(?:Verification: )?Pages: file=/i},
   {key:"vdoi",       label:"DOI mismatch",           re:/^(?:Verification: )?DOI differs/i},
   {key:"vnodoisug",  label:"Unconfirmed DOI",        re:/^(?:Verification: )?(?:Possible|Different) DOI found but not suggested/i},
-  {key:"vmissing",   label:"Missing vs source",      re:/^(?:Verification: )?Missing [A-Za-z]+; found/i},
+  // DOI excluded — that note has its own "DOI now found" bucket above.
+  {key:"vmissing",   label:"Missing vs source",      re:/^(?:Verification: )?Missing (?!DOI\b)[A-Za-z]+; found/i},
   {key:"vurl",       label:"Dead link",              re:/^(?:Verification: )?URL (?:unreachable|timed out)/i},
   {key:"vpreprint",  label:"Preprint",               re:/^(?:Verification: )?(?:Published version|Preprint —|DOI is a preprint DOI)/i},
   {key:"verror",     label:"Lookup failed",          re:/^Verification error/i},
@@ -2199,6 +2207,14 @@ function entryIssueCategories(e){
   // entries too, so an otherwise flawless article with no DOI still shows up.
   for(const c of ISSUE_CATEGORIES){ if(c.match && c.match(e)) add(c.key,"warn"); }
   return out;
+}
+/* True when a verification lookup supplied the DOI the entry lacks — the note is
+   only written for an entry with no doi field, and the fix is still pending. Such
+   entries belong in "DOI now found" instead of "Missing DOI/URL". */
+function verifyFoundMissingDoi(e){
+  const v=e&&e._verify;
+  if(!v || v.status!=="found") return false;
+  return (v.notes||[]).some(n=>/^Missing DOI; found/i.test(String(n)));
 }
 function entryHasIssueCategory(e,key){
   return entryIssueCategories(e).has(key);
