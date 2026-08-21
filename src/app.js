@@ -457,8 +457,9 @@ function lintAll(entries){
       // bare values (macros/concats) are serialized verbatim and never braced
       if(!pv || (e.bare&&e.bare[pf])) continue;
       for(const w of CONFIG.protectedWords){
-        const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
-        if(re.test(pv))
+        // ask the rewriter itself, so a word that only occurs inside a math span
+        // (where bracing is skipped) never raises a warning no button can clear
+        if(protectWordsInValue(pv,[w])!==pv)
           add("warn",`"${w}" in ${pf} is not brace-protected (casing may be lost)`,"{"+w+"}",
             [{label:"Brace it",kind:"protectWord",field:pf,word:w,auto:true}]);
       }
@@ -735,17 +736,38 @@ function fieldValueForWrite(field,value){
   const v=String(value==null?"":value);
   return CONFIG.checks.escapeAmpersand && ampEscapable(field) ? escapeAmpersands(v) : v;
 }
+/* Math is code, not prose: everything between $…$, $$…$$, \(…\) and \[…\] is a
+   LaTeX expression, so Title-Casing and protected-word bracing have to copy it
+   verbatim — "$\epsilon$" recased to "$\Epsilon$" is an undefined control
+   sequence, and a brace dropped into "$AI$" changes the math. An escaped "\$" is
+   a literal dollar sign and can never open a span. */
+const MATH_SPAN=/\\\$|\$\$[\s\S]*?\$\$|\$(?:\\[\s\S]|[^$\\])*\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/g;
+/* Apply `fn` to the prose between math spans, `onMath` to each span (by default it
+   is passed through unchanged). An unpaired "$" matches nothing, so a title with a
+   stray dollar stays ordinary prose instead of being swallowed to the end. */
+function mapOutsideMath(value,fn,onMath){
+  const s=String(value==null?"":value);
+  let out="", last=0, m;
+  MATH_SPAN.lastIndex=0;
+  while((m=MATH_SPAN.exec(s))){
+    out+=fn(s.slice(last,m.index))+(onMath?onMath(m[0]):m[0]);
+    last=m.index+m[0].length;
+  }
+  return out+fn(s.slice(last));
+}
 // `words` restricts the rewrite to a subset of CONFIG.protectedWords, so the
 // per-word "Brace it" fix braces only the word its warning is about.
 function protectWordsInValue(value,words){
-  let t=value;
-  for(const w of (words||CONFIG.protectedWords)){
-    // case-insensitive match, but always write back the canonical casing of the
-    // protected word — so Title-casing can never alter it (DNA stays DNA, not Dna)
-    const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
-    t=t.replace(re,(m,a,b,c)=>a+"{"+w+"}"+c);
-  }
-  return t;
+  return mapOutsideMath(value,prose=>{
+    let t=prose;
+    for(const w of (words||CONFIG.protectedWords)){
+      // case-insensitive match, but always write back the canonical casing of the
+      // protected word — so Title-casing can never alter it (DNA stays DNA, not Dna)
+      const re=new RegExp(`(^|[^{\\w])(${escapeRe(w)})([^}\\w]|$)`,"gi");
+      t=t.replace(re,(m,a,b,c)=>a+"{"+w+"}"+c);
+    }
+    return t;
+  });
 }
 function orderedFieldNames(e){
   const fo=CONFIG.formatting.fieldOrder;
@@ -848,10 +870,11 @@ function serializeEntry(e,useFixedKey,overrideKey){
   return `@${type}{${key},\n${lines.join("\n")}\n}`;
 }
 function titleCase(s){
-  // Leave {braced} segments untouched; Title-Case the rest. Stopwords stay lowercase
-  // except the very first word. (Protected words are then re-cased by protectWordsInValue.)
+  // Leave {braced} segments and math spans untouched; Title-Case the rest. Stopwords
+  // stay lowercase except the very first word. (Protected words are then re-cased by
+  // protectWordsInValue.)
   let first=true;
-  return s.replace(/(\{[A-Za-z]\}[A-Za-z]+(?:['’\-][A-Za-z]+)*)|(\{[^{}]*\})|([^{}]+)/g,(m,protectedHead,braced,free)=>{
+  return mapOutsideMath(s,prose=>prose.replace(/(\{[A-Za-z]\}[A-Za-z]+(?:['’\-][A-Za-z]+)*)|(\{[^{}]*\})|([^{}]+)/g,(m,protectedHead,braced,free)=>{
     if(protectedHead){ first=false; return protectedHead; }
     if(braced){ first=false; return braced; }
     return free.replace(/[A-Za-z]+(?:['’\-][A-Za-z]+)*/g,(w)=>{
@@ -860,7 +883,10 @@ function titleCase(s){
       first=false;
       return out;
     });
-  });
+  }),
+  // "$x$ of the …": the formula is a word of its own, so the stopword after it
+  // keeps its lowercase instead of being treated as the title's first word.
+  math=>{ first=false; return math; });
 }
 function titleCaseWord(w){
   return w.split("-").map(part=>{
