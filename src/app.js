@@ -1143,6 +1143,13 @@ function importedVerifyNoteResolved(e,v,note){
     const cmp=authorListCompare(e,{authors:v.matchedAuthors});
     return !!(cmp && cmp.ok);
   }
+  if(/^Author list (incomplete|has extra authors|differs) vs /.test(n) && v.matchedAuthors!=null){
+    // resolved once the direction(s) this note named no longer leave anyone over
+    const gaps=authorListGaps(e,{authors:v.matchedAuthors});
+    if(!gaps) return false;
+    return !(/; not in file: /.test(n) && gaps.missing.length)
+        && !(/; not in (?!file: )/.test(n) && gaps.extra.length);
+  }
   if(foundDoi && /^Different DOI found but not suggested/i.test(n)) return curDoi===foundDoi;
   return false;
 }
@@ -1504,6 +1511,51 @@ function authorListCompare(e,r){
     ok:matched>0 && firstNameConflicts===0 && (ratio>=0.5 || matched>=2)
   };
 }
+/* Folded name tokens, order-free: "van der Berg, Jan" and "Jan van der Berg" give
+   the same set. Initials are dropped — they can't tell two people apart here. */
+function looseNameTokens(display){
+  return [...new Set(translitPlain(latexToUnicode(String(display||""))).toLowerCase()
+    .split(/[^a-z]+/).filter(t=>t.length>1))];
+}
+function looseSameName(a,b){
+  const A=looseNameTokens(a), B=looseNameTokens(b);
+  const [short,long]=A.length<=B.length?[A,B]:[B,A];
+  return short.length>=2 && short.every(t=>long.includes(t));
+}
+/* authorListCompare() scores overlap against the shorter list, so a file list that
+   is a clean subset of the source's passes it. This reports what such a passing
+   list still leaves over: authors the source has and the file lacks (missing), and
+   the reverse (extra). Leftovers that are the same name in another shape (particles,
+   double surnames, surname-first order) are paired off first. A file list ending in
+   "and others" is still reported as incomplete — the full names are preferred —
+   with "others" itself kept out of the counts and the extras. A source that says
+   its own list is truncated can't show a file author to be extra. */
+function authorListGaps(e,r){
+  const c=authorListCompare(e,r);
+  if(!c || !c.ok) return null;
+  const isOthers=n=>/^others$/i.test(n);
+  const cutShort=c.unmatchedFile.some(isOthers);
+  const missing=c.unmatchedDb.slice();
+  const extra=c.unmatchedFile.filter(n=>!isOthers(n)).filter(a=>{
+    const i=missing.findIndex(b=>looseSameName(a,b));
+    if(i<0) return true;
+    missing.splice(i,1);
+    return false;
+  });
+  return {fileCount:c.file.length-(cutShort?1:0), dbCount:c.db.length, cutShort,
+    missing, extra:r.authorsTruncated?[]:extra};
+}
+function authorListGapNote(gaps,source){
+  const names=list=>list.slice(0,3).map(n=>`"${n}"`).join(", ")+(list.length>3?`, +${list.length-3} more`:"");
+  const count=n=>`${n} author${n===1?"":"s"}`;
+  const head=gaps.missing.length&&gaps.extra.length?"differs":gaps.missing.length?"incomplete":"has extra authors";
+  const detail=[
+    gaps.missing.length?`not in file: ${names(gaps.missing)}`:"",
+    gaps.extra.length?`not in ${source}: ${names(gaps.extra)}`:""
+  ].filter(Boolean).join("; ");
+  const fileCount=count(gaps.fileCount)+(gaps.cutShort?` and "others"`:"");
+  return `Author list ${head} vs ${source}: file has ${fileCount}, ${source} has ${count(gaps.dbCount)}; ${detail}`;
+}
 function authorExpansionCandidates(e,r){
   const file=authorPartsFromBib(e.fields.author||e.fields.editor||"");
   const db=authorPartsFromList(r.authors||"");
@@ -1576,7 +1628,8 @@ function doiSuggestionConfidence(e,r,title){
    "Last, First and Last, First" string. Name order is source-dependent: PubMed
    lists "Surname Initials"; every other source lists the given name first. */
 function dbAuthorToBib(name,surnameFirst){
-  let s=String(name||"").replace(/\s+/g," ").trim();
+  // OpenAlex writes double-barrelled names with U+2010/U+2011, which pdfLaTeX rejects
+  let s=String(name||"").replace(/[\u2010\u2011]/g,"-").replace(/\s+/g," ").trim();
   if(!s) return "";
   s=s.replace(/\s+\d{1,4}$/,"");        // strip DBLP disambiguation suffix ("Wei Wang 0001")
   if(s.includes(",")) return s;         // already "Last, First"
@@ -1885,9 +1938,18 @@ async function verifyEntry(e){
         const firstMismatch=primary.firstAuthor && efAuthorName && !authorLastMatches(efAuthorName,primary.firstAuthor);
         const listMismatch=!!(authorList && !authorList.ok);
         const expansions=authorList && authorList.ok ? authorExpansionCandidates(e,primary) : [];
+        const gaps=authorListGaps(e,primary);
         if(primarySafeFixes && (firstMismatch||listMismatch) && bibAuthorsDiffer(fileAuthors,dbAuthors))
           addFix("author",dbAuthors,authorFixLabel("Set authors",dbAuthors));
-        else if(primarySafeFixes && expansions.length && bibAuthorsDiffer(fileAuthors,dbAuthors)){
+        else if(gaps && (gaps.missing.length || gaps.extra.length)){
+          // The lists overlap well enough to be the same work, yet one side has
+          // authors the other lacks. Suggest the source's list only when it knows
+          // authors the file doesn't; a file with extra authors gets the note alone,
+          // since the source's list may be the incomplete one. Never an auto fix.
+          out.notes.push(authorListGapNote(gaps,primary.source));
+          if(primarySafeFixes && gaps.missing.length && bibAuthorsDiffer(fileAuthors,dbAuthors))
+            addFix("author",dbAuthors,authorFixLabel("Set authors",dbAuthors));
+        }else if(primarySafeFixes && expansions.length && bibAuthorsDiffer(fileAuthors,dbAuthors)){
           out.notes.push(authorExpansionNote(expansions,primary.source));
           addFix("author",dbAuthors,authorFixLabel("Expand authors",dbAuthors),true);
         }

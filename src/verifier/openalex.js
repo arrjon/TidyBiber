@@ -27,7 +27,9 @@ function normOpenAlex(w){
   const pages=b.first_page?(b.last_page&&b.last_page!==b.first_page?`${b.first_page}-${b.last_page}`:b.first_page):"";
   return { title:w.title||w.display_name||"", year:w.publication_year?String(w.publication_year):"",
     doi:(w.doi||"").replace(/^https?:\/\/(dx\.)?doi\.org\//i,""),
-    firstAuthor:fa.split(/\s+/).pop()||"", authors:authors.join("; "), journal:venue, pages, publisher,
+    firstAuthor:fa.split(/\s+/).pop()||"", authors:authors.join("; "),
+    // list responses cap authorships at 100 and say so; a capped list can't prove a file author extra
+    authorsTruncated:!!w.is_authors_truncated, journal:venue, pages, publisher,
     volume:b.volume||"", number:b.issue||"", retracted:!!w.is_retracted,
     source:"OpenAlex", url:w.doi||w.id||"" };
 }
